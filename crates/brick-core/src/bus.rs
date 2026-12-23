@@ -1,0 +1,288 @@
+use brick_sdk::{BrickError, BrickEvent, SubscriptionId};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+/// Default maximum synchronous re-entrant event dispatch depth.
+pub const DEFAULT_MAX_EVENT_DEPTH: usize = 32;
+
+/// Callback invoked when an event matches a subscription.
+pub type EventCallback = Arc<dyn Fn(&BrickEvent) -> Result<(), BrickError> + Send + Sync>;
+
+/// Callback invoked when a registered command is dispatched.
+pub type CommandCallback =
+    Arc<dyn Fn(&str, serde_json::Value) -> Result<serde_json::Value, BrickError> + Send + Sync>;
+
+thread_local! {
+    static EVENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct DepthGuard;
+
+impl DepthGuard {
+    fn enter(max_depth: usize) -> Result<Self, BrickError> {
+        let current = EVENT_DEPTH.with(|d| d.get());
+        if current >= max_depth {
+            return Err(BrickError::EventLoopLimitExceeded { max_depth });
+        }
+        EVENT_DEPTH.with(|d| d.set(current + 1));
+        Ok(Self)
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        EVENT_DEPTH.with(|d| {
+            let current = d.get();
+            d.set(current.saturating_sub(1));
+        });
+    }
+}
+
+#[derive(Clone)]
+struct SubscriptionEntry {
+    id: SubscriptionId,
+    subscriber_id: String,
+    pattern: String,
+    callback: EventCallback,
+    internal: bool,
+}
+
+#[derive(Clone)]
+struct CommandEntry {
+    owner_id: String,
+    callback: CommandCallback,
+}
+
+/// Decoupled pub/sub Event and Command Bus shared between `brick-core` and Bricks.
+pub struct EventCommandBus {
+    max_depth: usize,
+    next_sequence: AtomicU64,
+    next_sub_id: AtomicU64,
+    subscriptions: RwLock<Vec<SubscriptionEntry>>,
+    commands: RwLock<HashMap<String, CommandEntry>>,
+}
+
+impl Default for EventCommandBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventCommandBus {
+    /// Creates a new bus with [`DEFAULT_MAX_EVENT_DEPTH`].
+    pub fn new() -> Self {
+        Self::with_max_depth(DEFAULT_MAX_EVENT_DEPTH)
+    }
+
+    /// Creates a new bus with a custom maximum re-entrant event depth.
+    pub fn with_max_depth(max_depth: usize) -> Self {
+        Self {
+            max_depth: max_depth.max(1),
+            next_sequence: AtomicU64::new(1),
+            next_sub_id: AtomicU64::new(1),
+            subscriptions: RwLock::new(Vec::new()),
+            commands: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Subscribes `subscriber_id` to events matching `topic_pattern` (exact, `"prefix:*"`, or `"*"`).
+    pub fn subscribe(
+        &self,
+        subscriber_id: &str,
+        topic_pattern: &str,
+        callback: EventCallback,
+    ) -> Result<SubscriptionId, BrickError> {
+        self.subscribe_with_kind(subscriber_id, topic_pattern, callback, false)
+    }
+
+    /// Registers an internal core subscription excluded from public `subscription_count()`.
+    pub(crate) fn subscribe_internal(
+        &self,
+        subscriber_id: &str,
+        topic_pattern: &str,
+        callback: EventCallback,
+    ) -> Result<SubscriptionId, BrickError> {
+        self.subscribe_with_kind(subscriber_id, topic_pattern, callback, true)
+    }
+
+    fn subscribe_with_kind(
+        &self,
+        subscriber_id: &str,
+        topic_pattern: &str,
+        callback: EventCallback,
+        internal: bool,
+    ) -> Result<SubscriptionId, BrickError> {
+        if topic_pattern.trim().is_empty() {
+            return Err(BrickError::InvalidInput(
+                "topic pattern must not be empty".to_string(),
+            ));
+        }
+
+        let id = SubscriptionId::new(self.next_sub_id.fetch_add(1, Ordering::Relaxed));
+        let entry = SubscriptionEntry {
+            id,
+            subscriber_id: subscriber_id.to_string(),
+            pattern: topic_pattern.to_string(),
+            callback,
+            internal,
+        };
+
+        self.subscriptions
+            .write()
+            .expect("subscriptions lock poisoned")
+            .push(entry);
+        Ok(id)
+    }
+
+    /// Removes a subscription by ID, returning `true` if one was removed.
+    pub fn unsubscribe(&self, sub_id: SubscriptionId) -> bool {
+        let mut subs = self
+            .subscriptions
+            .write()
+            .expect("subscriptions lock poisoned");
+        let before = subs.len();
+        subs.retain(|s| s.id != sub_id);
+        subs.len() != before
+    }
+
+    /// Publishes an event onto the bus and invokes all matching subscribers.
+    pub fn publish(
+        &self,
+        source: &str,
+        topic: &str,
+        payload: serde_json::Value,
+    ) -> Result<u64, BrickError> {
+        if topic.trim().is_empty() {
+            return Err(BrickError::InvalidInput(
+                "event topic must not be empty".to_string(),
+            ));
+        }
+
+        let _guard = DepthGuard::enter(self.max_depth)?;
+        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+        let event = BrickEvent {
+            topic: topic.to_string(),
+            source: source.to_string(),
+            payload,
+            sequence,
+        };
+
+        // Snapshot matching callbacks before invoking them so callbacks can safely re-enter the bus.
+        let matching: Vec<SubscriptionEntry> = {
+            let subs = self
+                .subscriptions
+                .read()
+                .expect("subscriptions lock poisoned");
+            subs.iter()
+                .filter(|s| topic_matches(&s.pattern, &event.topic))
+                .cloned()
+                .collect()
+        };
+
+        for sub in matching {
+            if let Err(err) = (sub.callback)(&event) {
+                if matches!(err, BrickError::EventLoopLimitExceeded { .. }) {
+                    return Err(err);
+                }
+                if event.topic != "brick:error" {
+                    let _ = self.publish(
+                        "core",
+                        "brick:error",
+                        serde_json::json!({
+                            "brick_id": sub.subscriber_id,
+                            "topic": event.topic,
+                            "error": err.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+
+        Ok(sequence)
+    }
+
+    /// Registers a named command owned by `owner_id`.
+    pub fn register_command(
+        &self,
+        owner_id: &str,
+        command: &str,
+        callback: CommandCallback,
+    ) -> Result<(), BrickError> {
+        if command.trim().is_empty() {
+            return Err(BrickError::InvalidInput(
+                "command name must not be empty".to_string(),
+            ));
+        }
+
+        let mut cmds = self.commands.write().expect("commands lock poisoned");
+        if cmds.contains_key(command) {
+            return Err(BrickError::AlreadyExists(format!(
+                "command '{command}' is already registered"
+            )));
+        }
+
+        cmds.insert(
+            command.to_string(),
+            CommandEntry {
+                owner_id: owner_id.to_string(),
+                callback,
+            },
+        );
+        Ok(())
+    }
+
+    /// Dispatches a registered command by name.
+    pub fn dispatch_command(
+        &self,
+        command: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, BrickError> {
+        let entry = {
+            let cmds = self.commands.read().expect("commands lock poisoned");
+            cmds.get(command).cloned()
+        }
+        .ok_or_else(|| BrickError::NotFound(format!("command '{command}' not registered")))?;
+
+        (entry.callback)(command, payload)
+    }
+
+    /// Removes all subscriptions and registered commands owned by `brick_id`.
+    pub fn remove_brick(&self, brick_id: &str) {
+        self.subscriptions
+            .write()
+            .expect("subscriptions lock poisoned")
+            .retain(|s| s.subscriber_id != brick_id);
+
+        self.commands
+            .write()
+            .expect("commands lock poisoned")
+            .retain(|_, entry| entry.owner_id != brick_id);
+    }
+
+    /// Returns the number of active non-internal event subscriptions.
+    pub fn subscription_count(&self) -> usize {
+        self.subscriptions
+            .read()
+            .expect("subscriptions lock poisoned")
+            .iter()
+            .filter(|s| !s.internal)
+            .count()
+    }
+
+    /// Returns the number of registered commands.
+    pub fn command_count(&self) -> usize {
+        self.commands.read().expect("commands lock poisoned").len()
+    }
+}
+
+fn topic_matches(pattern: &str, topic: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return topic.starts_with(prefix);
+    }
+    pattern == topic
+}
