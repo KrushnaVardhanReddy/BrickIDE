@@ -544,3 +544,62 @@ fn fs_entry_serializes_and_brick_context_fs_methods_enforce_fs_read() {
         Err(BrickError::NotFound(_))
     ));
 }
+
+#[test]
+fn wasm_abi_packing_envelopes_and_dispatch_helpers_roundtrip() {
+    use brick_sdk::wasm::{
+        dealloc_raw, escape_html, pack_ptr_len, unpack_ptr_len, GuestCommandResponse,
+        GuestRenderResponse, GuestStatusResponse, HostErrorPayload, HostResponse,
+    };
+
+    let packed = pack_ptr_len(0x1234_5678, 42);
+    assert_eq!(unpack_ptr_len(packed), (0x1234_5678, 42));
+
+    let neg_ptr = pack_ptr_len(-4, 16);
+    assert_eq!(unpack_ptr_len(neg_ptr), (-4, 16));
+
+    let err = BrickError::PermissionDenied {
+        brick_id: "@test/wasm".to_string(),
+        capability: Capability::FsRead,
+    };
+    let payload = HostErrorPayload::from_brick_error(&err);
+    let err_json = serde_json::to_string(&HostResponse::<()>::Err { error: payload }).unwrap();
+    let decoded: HostResponse<()> = serde_json::from_str(&err_json).unwrap();
+    match decoded {
+        HostResponse::Err { error } => assert_eq!(error.into_brick_error(), err),
+        HostResponse::Ok { .. } => panic!("expected error envelope"),
+    }
+
+    let opt_err: HostResponse<Option<BufferSnapshot>> = serde_json::from_str(&err_json).unwrap();
+    assert!(matches!(opt_err, HostResponse::Err { .. }));
+
+    let ok_json = serde_json::to_string(&HostResponse::Ok { ok: () }).unwrap();
+    assert!(matches!(
+        serde_json::from_str::<HostResponse<()>>(&ok_json).unwrap(),
+        HostResponse::Ok { ok: () }
+    ));
+
+    let status: GuestStatusResponse = serde_json::from_str(r#"{"ok":true}"#).unwrap();
+    assert_eq!(status, GuestStatusResponse::Ok { ok: true });
+
+    let render: GuestRenderResponse = serde_json::from_str(r#"{"html":null}"#).unwrap();
+    assert_eq!(render, GuestRenderResponse::Html { html: None });
+
+    let cmd: GuestCommandResponse = serde_json::from_str(r#"{"value":{"count":3}}"#).unwrap();
+    assert_eq!(
+        cmd,
+        GuestCommandResponse::Value {
+            value: serde_json::json!({ "count": 3 })
+        }
+    );
+
+    assert_eq!(
+        escape_html("<script>\"a\" & 'b'</script>"),
+        "&lt;script&gt;&quot;a&quot; &amp; &#39;b&#39;&lt;/script&gt;"
+    );
+
+    // Ensure alloc/dealloc handles zero/negative safely
+    assert_eq!(brick_sdk::wasm::alloc_raw(0), 0);
+    assert_eq!(brick_sdk::wasm::alloc_raw(-1), 0);
+    unsafe { dealloc_raw(0, 10) };
+}

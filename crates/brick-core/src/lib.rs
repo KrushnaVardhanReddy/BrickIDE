@@ -5,6 +5,7 @@ pub mod bus;
 pub mod host;
 pub mod loader;
 pub mod slots;
+pub mod wasm;
 
 pub use buffer::{BufferManager, TextBuffer};
 pub use bus::{CommandCallback, EventCallback, EventCommandBus, DEFAULT_MAX_EVENT_DEPTH};
@@ -14,3 +15,4 @@ pub use loader::{
     InstalledBrickInfo, LoadFailure, LoadReport, UiOnlyBrickAdapter,
 };
 pub use slots::{sanitize_brick_id, SlotInfo, SlotManager, SlotRenderer};
+pub use wasm::WasmBrickAdapter;

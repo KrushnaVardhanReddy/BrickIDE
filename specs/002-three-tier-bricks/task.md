@@ -33,12 +33,12 @@
 - [x] **Green**: Implement `UiOnlyBrickAdapter` in `crates/brick-core` and wire it into `BrickLoader`.
 
 ## 5. Tier 2 Adapter: WASM via `wasmtime` (`WasmBrickAdapter`) (TDD)
-- [ ] **Red**: Write failing tests (using real compiled test `.wasm` fixtures) for:
+- [x] **Red**: Write failing tests (using real compiled test `.wasm` fixtures) for:
   - Loading `plugin.wasm` via `wasmtime` and invoking `brick_on_load`, `brick_on_event`, `brick_on_command`, `brick_render_slot`, and `brick_on_unload`
   - Capability-gated `"brick"` host imports (`events:subscribe`, `events:publish`, `commands:register`, `commands:execute`, `buffer:read`, `buffer:write`, `fs:read`, `ui:slot`), verifying unauthorized calls return `PermissionDenied`
   - Resource/fuel limits (infinite loop WASM module traps cleanly without hanging host) and memory limit enforcement
   - Re-entrant event handling without `Mutex` deadlock
-- [ ] **Green**: Add `wasmtime` dependency, implement `WasmBrickAdapter` in `crates/brick-core`, and provide ergonomic WASM guest ABI helpers in `brick-sdk`.
+- [x] **Green**: Add `wasmtime` dependency, implement `WasmBrickAdapter` in `crates/brick-core`, and provide ergonomic WASM guest ABI helpers in `brick-sdk`.
 
 ## 6. Tier 3 Adapter: Sidecar via JSON-RPC 2.0 stdio (`SidecarBrickAdapter`) (TDD)
 - [ ] **Red**: Write failing tests (using a real test sidecar script/binary over stdio) for:
@@ -52,7 +52,7 @@
 - [x] **Tier 1 Examples**:
   - Create `bricks/welcome-panel/` (`@official/welcome-panel` — `RightSidebar`)
   - Create `bricks/word-counter/` (`@official/word-counter` — `LeftSidebar`, pure HTML + HTMX + Alpine.js)
-- [ ] **Tier 2 Examples**:
+- [x] **Tier 2 Examples**:
   - Create `bricks/file-explorer/` (`@official/file-explorer` — `LeftSidebar`, compiled to `plugin.wasm`)
   - Create `bricks/todo-finder/` (`@official/todo-finder` — `RightSidebar`, compiled to `plugin.wasm`)
 - [ ] **Tier 3 Examples**:

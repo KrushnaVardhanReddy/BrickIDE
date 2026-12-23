@@ -1,4 +1,5 @@
 use crate::host::{validate_relative_subpath, BrickHost};
+use crate::wasm::WasmBrickAdapter;
 use brick_sdk::{
     BrickContext, BrickError, BrickExtension, BrickManifest, BrickTier, HtmlFragment, UiSlot,
     DEFAULT_WASM_ENTRY,
@@ -330,11 +331,11 @@ impl BrickLoader {
 
         let extension: Arc<dyn BrickExtension> = match manifest.brick.tier {
             BrickTier::Ui => Arc::new(UiOnlyBrickAdapter::new(manifest.clone(), brick_dir)?),
-            BrickTier::Wasm => {
-                return Err(BrickError::Internal(format!(
-                    "tier 'wasm' runtime adapter is not yet enabled for '{brick_id}'"
-                )));
-            }
+            BrickTier::Wasm => Arc::new(WasmBrickAdapter::new_with_bus(
+                manifest.clone(),
+                brick_dir,
+                Some(Arc::downgrade(host.bus())),
+            )?),
             BrickTier::Sidecar => {
                 return Err(BrickError::Internal(format!(
                     "tier 'sidecar' runtime adapter is not yet enabled for '{brick_id}'"

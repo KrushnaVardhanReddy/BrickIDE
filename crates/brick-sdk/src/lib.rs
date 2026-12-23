@@ -4,6 +4,7 @@ pub mod error;
 pub mod manifest;
 pub mod traits;
 pub mod types;
+pub mod wasm;
 
 pub use error::BrickError;
 pub use manifest::{
