@@ -9,7 +9,7 @@
 - [x] Initialize Cargo workspace (`Cargo.toml`) with crates:
   - `crates/brick-sdk` (public traits, types, `BrickContext` interface, `brick.toml` manifest schema)
   - `crates/brick-core` (Text Buffer Engine, UI Slot Manager, Event & Command Bus, Brick Registry/Host)
-  - [ ] `src-tauri` (minimal Tauri shell bridging webview HTTP/IPC requests to `brick-core` with HTMX + Alpine.js assets and zero Node.js build pipeline)
+  - [x] `src-tauri` (minimal Tauri shell bridging webview HTTP/IPC requests to `brick-core` with HTMX + Alpine.js assets and zero Node.js build pipeline)
 - [x] Verify workspace compiles cleanly with `cargo check --workspace`.
 
 ## 2. `brick-sdk` Contracts & `brick.toml` Manifest (TDD)
@@ -44,7 +44,7 @@
 
 ## 6. Brick Host & Tauri Vertical Slice E2E
 - [x] **Red**: Write integration test loading a mock `BrickExtension` through `BrickHost` (manifest validation → `on_load` → buffer edit → event received → `render_slot` HTML returned → `on_unload` cleanup).
-- [ ] **Green**: Implement `BrickHost` in `brick-core` *(done)* and wire the minimal Tauri + HTMX + Alpine.js shell (`LeftSidebar` slot + editor buffer) *(pending)*.
+- [x] **Green**: Implement `BrickHost` in `brick-core` and wire the minimal Tauri + HTMX + Alpine.js shell (`LeftSidebar` slot + editor buffer).
 - [ ] **Real E2E**: Run the Tauri app / E2E fixture check verifying live typing in the text buffer triggers Event Bus updates and swaps an HTML fragment into `LeftSidebar` via HTMX + Alpine.js.
 
 ## 7. Local AI Review, Verify & Ship

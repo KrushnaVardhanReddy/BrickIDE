@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BrickIDE — Microkernel Shell</title>
+  <script src="./vendor/htmx.min.js"></script>
+  <script defer src="./vendor/alpine.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-alt: #162033;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #f97316;
+      --accent-soft: rgba(249, 115, 22, 0.14);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.55rem 1rem;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.875rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      background: var(--accent);
+      display: inline-block;
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      min-height: 0;
+    }
+    .sidebar {
+      background: var(--panel-alt);
+      border-right: 1px solid var(--border);
+      padding: 0.75rem;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+    .slot-label {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    .editor-pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--bg);
+    }
+    .editor-textarea {
+      flex: 1;
+      width: 100%;
+      resize: none;
+      border: 0;
+      outline: none;
+      padding: 1.1rem 1.25rem;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.95rem;
+      line-height: 1.6;
+    }
+    .statusbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.35rem 1rem;
+      background: var(--panel-alt);
+      border-top: 1px solid var(--border);
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 0.35rem 0.65rem;
+      font-size: 0.78rem;
+    }
+    button:hover { border-color: var(--accent); }
+    .btn-primary {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #fdba74;
+    }
+    .btn-ghost {
+      background: transparent;
+      padding: 0.2rem 0.45rem;
+    }
+    .brick-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+    .brick-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 0.5rem;
+    }
+    .brick-header h3 {
+      margin: 0;
+      font-size: 0.9rem;
+    }
+    .brick-id {
+      font-size: 0.72rem;
+      color: var(--muted);
+      font-family: ui-monospace, monospace;
+    }
+    .brick-metrics {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.4rem;
+    }
+    .metric {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.45rem;
+      text-align: center;
+    }
+    .metric-label {
+      display: block;
+      font-size: 0.68rem;
+      color: var(--muted);
+    }
+    .metric-value {
+      font-size: 1rem;
+      color: var(--text);
+    }
+    .brick-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .badge {
+      padding: 0.1rem 0.45rem;
+      border-radius: 999px;
+      font-size: 0.68rem;
+      font-weight: 600;
+    }
+    .badge-clean {
+      background: rgba(34, 197, 94, 0.15);
+      color: #86efac;
+    }
+    .badge-dirty {
+      background: rgba(245, 158, 11, 0.15);
+      color: #fcd34d;
+    }
+    .event-drawer {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.65rem;
+      font-size: 0.75rem;
+    }
+    .event-list {
+      list-style: none;
+      padding: 0;
+      margin: 0.45rem 0 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      max-height: 170px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body x-data="brickShell()" x-init="init()">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>BrickIDE</span>
+      <span style="color: var(--muted); font-weight: 400;">Microkernel Core</span>
+    </div>
+    <div class="toolbar">
+      <button type="button" x-on:click="undo()">Undo</button>
+      <button type="button" x-on:click="redo()">Redo</button>
+      <button type="button" class="btn-primary" x-on:click="save()">Save</button>
+      <button type="button" x-on:click="showEvents = !showEvents" x-text="showEvents ? 'Hide Bus' : 'Show Bus'">Show Bus</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="sidebar">
+      <div class="slot-label">Slot: LeftSidebar</div>
+      <div
+        id="slot-left-sidebar-host"
+        hx-get="/slots/left-sidebar"
+        hx-trigger="load, brick:slot-refresh from:body"
+        hx-target="#slot-left-sidebar-host"
+        hx-swap="innerHTML"
+      >
+        <div id="slot-left-sidebar">
+          <div class="brick-panel">Loading LeftSidebar Bricks...</div>
+        </div>
+      </div>
+
+      <section class="event-drawer" x-show="showEvents">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong>Event Bus</strong>
+          <button
+            type="button"
+            class="btn-ghost"
+            hx-get="/events"
+            hx-trigger="load, brick:event from:body"
+            hx-target="#event-feed-list"
+            hx-swap="outerHTML"
+          >
+            Refresh
+          </button>
+        </div>
+        <ul id="event-feed-list" class="event-list">
+          <li>Waiting for events...</li>
+        </ul>
+      </section>
+    </aside>
+
+    <section class="editor-pane">
+      <textarea
+        class="editor-textarea"
+        spellcheck="false"
+        placeholder="Start typing in BrickIDE..."
+        x-model="content"
+        x-on:input.debounce.75ms="syncBuffer()"
+      ></textarea>
+    </section>
+  </main>
+
+  <footer class="statusbar">
+    <span>
+      Buffer #<span x-text="bufferId ?? '-'">-</span>
+      · v<span x-text="version">1</span>
+      · <span x-text="isDirty ? 'Modified' : 'Saved'">Saved</span>
+    </span>
+    <span>Zero-build UI: Tauri IPC + HTMX + Alpine.js</span>
+  </footer>
+
+  <script>
+    (function setupHtmxTauriBridge() {
+      document.addEventListener("htmx:beforeRequest", function (evt) {
+        const tauri = window.__TAURI__;
+        if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") {
+          return;
+        }
+        const path = evt.detail?.pathInfo?.requestPath || "";
+        if (!path.startsWith("/slots/") && !path.startsWith("/commands/") && path !== "/events") {
+          return;
+        }
+        evt.preventDefault();
+        const method = (evt.detail?.requestConfig?.verb || "GET").toUpperCase();
+        const elt = evt.detail?.elt;
+        const target = evt.detail?.target;
+        const swapStyle =
+          (elt && elt.getAttribute && elt.getAttribute("hx-swap")) ||
+          (target && target.getAttribute && target.getAttribute("hx-swap")) ||
+          "innerHTML";
+
+        tauri.core
+          .invoke("htmx_request", { method: method, path: path })
+          .then(function (html) {
+            if (window.htmx && target) {
+              window.htmx.swap(target, html, { swapStyle: swapStyle });
+            } else if (target) {
+              target.innerHTML = html;
+            }
+          })
+          .catch(function (err) {
+            console.error("HTMX Tauri bridge error:", err);
+          });
+      });
+    })();
+
+    function brickShell() {
+      return {
+        bufferId: null,
+        content: "",
+        version: 1,
+        isDirty: false,
+        showEvents: true,
+        async init() {
+          const tauri = window.__TAURI__;
+          if (!tauri || !tauri.core) return;
+
+          const snap = await tauri.core.invoke("get_active_buffer");
+          if (snap) {
+            this.applySnapshot(snap);
+          }
+
+          if (tauri.event && typeof tauri.event.listen === "function") {
+            await tauri.event.listen("ui:slot_refresh", () => {
+              document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
+            });
+            await tauri.event.listen("brick:event", () => {
+              document.body.dispatchEvent(new CustomEvent("brick:event"));
+            });
+          }
+
+          document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
+          document.body.dispatchEvent(new CustomEvent("brick:event"));
+        },
+        applySnapshot(snap) {
+          this.bufferId = snap.id;
+          this.content = snap.content;
+          this.version = snap.version;
+          this.isDirty = snap.is_dirty;
+        },
+        async syncBuffer() {
+          const tauri = window.__TAURI__;
+          if (!tauri || !tauri.core || this.bufferId === null) return;
+          const snap = await tauri.core.invoke("set_buffer_content", {
+            bufferId: this.bufferId,
+            content: this.content,
+          });
+          this.bufferId = snap.id;
+          this.version = snap.version;
+          this.isDirty = snap.is_dirty;
+        },
+        async undo() {
+          const tauri = window.__TAURI__;
+          if (!tauri || !tauri.core || this.bufferId === null) return;
+          const snap = await tauri.core.invoke("undo_buffer", { bufferId: this.bufferId });
+          this.applySnapshot(snap);
+        },
+        async redo() {
+          const tauri = window.__TAURI__;
+          if (!tauri || !tauri.core || this.bufferId === null) return;
+          const snap = await tauri.core.invoke("redo_buffer", { bufferId: this.bufferId });
+          this.applySnapshot(snap);
+        },
+        async save() {
+          const tauri = window.__TAURI__;
+          if (!tauri || !tauri.core || this.bufferId === null) return;
+          const snap = await tauri.core.invoke("save_buffer", {
+            bufferId: this.bufferId,
+            path: null,
+          });
+          this.applySnapshot(snap);
+        },
+      };
+    }
+  </script>
+</body>
+</html>
