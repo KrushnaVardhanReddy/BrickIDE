@@ -41,12 +41,12 @@
 - [x] **Green**: Add `wasmtime` dependency, implement `WasmBrickAdapter` in `crates/brick-core`, and provide ergonomic WASM guest ABI helpers in `brick-sdk`.
 
 ## 6. Tier 3 Adapter: Sidecar via JSON-RPC 2.0 stdio (`SidecarBrickAdapter`) (TDD)
-- [ ] **Red**: Write failing tests (using a real test sidecar script/binary over stdio) for:
+- [x] **Red**: Write failing tests (using a real test sidecar script/binary over stdio) for:
   - Spawning `[sidecar].command` and completing `brick/initialize` JSON-RPC 2.0 handshake
   - Bidirectional JSON-RPC calls: Host → Sidecar (`brick/on_event`, `brick/on_command`, `brick/render_slot`, `brick/shutdown`) and Sidecar → Host (`bus/*`, `buffer/*`, `fs/*`, `ui/request_slot_refresh`) without deadlock
   - Capability gating on Sidecar → Host requests (returning JSON-RPC `-32003` when missing capability)
   - Startup timeout, crash detection (`brick:error`), and clean process termination on `unload_brick` / `Drop` (no zombie processes)
-- [ ] **Green**: Implement `SidecarBrickAdapter` and NDJSON JSON-RPC 2.0 transport in `crates/brick-core`.
+- [x] **Green**: Implement `SidecarBrickAdapter` and NDJSON JSON-RPC 2.0 transport in `crates/brick-core`.
 
 ## 7. Week 2 Example Bricks (`bricks/`) & Dynamic Tauri Shell (TDD + Real E2E)
 - [x] **Tier 1 Examples**:
@@ -55,7 +55,7 @@
 - [x] **Tier 2 Examples**:
   - Create `bricks/file-explorer/` (`@official/file-explorer` — `LeftSidebar`, compiled to `plugin.wasm`)
   - Create `bricks/todo-finder/` (`@official/todo-finder` — `RightSidebar`, compiled to `plugin.wasm`)
-- [ ] **Tier 3 Examples**:
+- [x] **Tier 3 Examples**:
   - Create `bricks/git-status-sidecar/` (`@official/git-status-sidecar` — `RightSidebar`, JSON-RPC 2.0 stdio)
   - Create `bricks/mini-terminal/` (`@official/mini-terminal` — `BottomPanel`, JSON-RPC 2.0 stdio)
 - [ ] **Tauri Shell Integration**:

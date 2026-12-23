@@ -4,6 +4,7 @@ pub mod buffer;
 pub mod bus;
 pub mod host;
 pub mod loader;
+pub mod sidecar;
 pub mod slots;
 pub mod wasm;
 
@@ -14,5 +15,6 @@ pub use loader::{
     confine_package_path, default_user_plugins_dir, BrickInstaller, BrickLoader, DiscoveryConfig,
     InstalledBrickInfo, LoadFailure, LoadReport, UiOnlyBrickAdapter,
 };
+pub use sidecar::SidecarBrickAdapter;
 pub use slots::{sanitize_brick_id, SlotInfo, SlotManager, SlotRenderer};
 pub use wasm::WasmBrickAdapter;

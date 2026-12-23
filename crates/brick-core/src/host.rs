@@ -462,6 +462,11 @@ impl BrickHost {
             .map(|b| Arc::clone(&b.context))
     }
 
+    pub(crate) fn brick_context(&self, brick_id: &str) -> Option<Arc<dyn BrickContext>> {
+        self.context_for(brick_id)
+            .map(|ctx| ctx as Arc<dyn BrickContext>)
+    }
+
     fn rollback_brick(&self, brick_id: &str) -> bool {
         let removed = self
             .bricks

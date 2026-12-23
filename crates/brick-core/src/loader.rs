@@ -1,4 +1,5 @@
 use crate::host::{validate_relative_subpath, BrickHost};
+use crate::sidecar::SidecarBrickAdapter;
 use crate::wasm::WasmBrickAdapter;
 use brick_sdk::{
     BrickContext, BrickError, BrickExtension, BrickManifest, BrickTier, HtmlFragment, UiSlot,
@@ -336,11 +337,11 @@ impl BrickLoader {
                 brick_dir,
                 Some(Arc::downgrade(host.bus())),
             )?),
-            BrickTier::Sidecar => {
-                return Err(BrickError::Internal(format!(
-                    "tier 'sidecar' runtime adapter is not yet enabled for '{brick_id}'"
-                )));
-            }
+            BrickTier::Sidecar => Arc::new(SidecarBrickAdapter::new_with_host(
+                manifest.clone(),
+                brick_dir,
+                Some(Arc::downgrade(host)),
+            )?),
         };
 
         host.load_brick(manifest, extension)?;
