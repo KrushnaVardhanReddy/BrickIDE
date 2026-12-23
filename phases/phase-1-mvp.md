@@ -27,7 +27,8 @@ Prove that all three extension models plug cleanly into the same UI Slot Manager
 - Record a 30-second vertical slice demo showing the microkernel and all three Brick tiers working together.
 
 ## Key Deliverables
-- `brick-core` (Text Buffer Engine, UI Slot Manager, Event & Command Bus)
-- `brick-sdk` trait contracts and `brick.toml` manifest/permission validation
-- Minimal example Bricks across Tiers 1, 2, and 3
+- [x] `brick-core` (Text Buffer Engine, UI Slot Manager, Event & Command Bus, BrickHost)
+- [x] `brick-sdk` trait contracts and `brick.toml` manifest/permission validation
+- [ ] `src-tauri` minimal desktop shell + HTMX/Alpine.js vertical slice
+- [ ] Minimal example Bricks across Tiers 1, 2, and 3
 - Reference specification: [`specs/001-microkernel-core/spec.md`](../specs/001-microkernel-core/spec.md)
