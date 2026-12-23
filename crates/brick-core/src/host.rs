@@ -3,11 +3,15 @@ use crate::bus::EventCommandBus;
 use crate::slots::SlotManager;
 use brick_sdk::{
     BrickContext, BrickError, BrickExtension, BrickManifest, BufferId, BufferSnapshot, Capability,
-    SubscriptionId, TextEdit, UiSlot,
+    FsEntry, SubscriptionId, TextEdit, UiSlot,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
+
+/// Maximum file size (1 MiB) allowed for `fs_read_file` and `core.open_file`.
+pub const MAX_FS_READ_BYTES: usize = 1024 * 1024;
 
 struct LoadedBrick {
     manifest: BrickManifest,
@@ -108,6 +112,9 @@ impl BrickContext for CoreBrickContext {
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, BrickError> {
         self.require_capability(Capability::CommandsExecute)?;
+        if command == "core.open_file" {
+            self.require_capability(Capability::FsRead)?;
+        }
         let host = self.upgrade_host()?;
         host.bus.dispatch_command(command, payload)
     }
@@ -135,6 +142,22 @@ impl BrickContext for CoreBrickContext {
         let host = self.upgrade_host()?;
         host.slots.request_refresh(slot, Some(&self.brick_id))
     }
+
+    fn workspace_root(&self) -> Option<PathBuf> {
+        self.host.upgrade().and_then(|host| host.workspace_root())
+    }
+
+    fn fs_list_dir(&self, rel_path: &str) -> Result<Vec<FsEntry>, BrickError> {
+        self.require_capability(Capability::FsRead)?;
+        let host = self.upgrade_host()?;
+        host.list_workspace_dir(rel_path)
+    }
+
+    fn fs_read_file(&self, rel_path: &str) -> Result<String, BrickError> {
+        self.require_capability(Capability::FsRead)?;
+        let host = self.upgrade_host()?;
+        host.read_workspace_file(rel_path).map(|(_, content)| content)
+    }
 }
 
 impl CoreBrickContext {
@@ -160,12 +183,22 @@ pub struct BrickHost {
     buffers: Arc<BufferManager>,
     bus: Arc<EventCommandBus>,
     slots: Arc<SlotManager>,
+    workspace_root: RwLock<Option<PathBuf>>,
     bricks: RwLock<HashMap<String, LoadedBrick>>,
 }
 
 impl BrickHost {
     /// Creates a new `BrickHost` with wired [`BufferManager`], [`EventCommandBus`], and [`SlotManager`].
     pub fn new() -> Arc<Self> {
+        Self::create(None)
+    }
+
+    /// Creates a new `BrickHost` rooted at `workspace_root` for workspace-jailed `fs:read` operations.
+    pub fn with_workspace(workspace_root: impl Into<PathBuf>) -> Arc<Self> {
+        Self::create(Some(workspace_root.into()))
+    }
+
+    fn create(workspace_root: Option<PathBuf>) -> Arc<Self> {
         let bus = Arc::new(EventCommandBus::new());
         let buffers = Arc::new(BufferManager::with_bus(Arc::clone(&bus)));
         let slots = Arc::new(SlotManager::with_bus(Arc::clone(&bus)));
@@ -174,6 +207,7 @@ impl BrickHost {
             buffers,
             bus,
             slots,
+            workspace_root: RwLock::new(workspace_root),
             bricks: RwLock::new(HashMap::new()),
         });
 
@@ -209,7 +243,46 @@ impl BrickHost {
             }),
         );
 
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.open_file",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let rel_path = payload["path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        BrickError::InvalidInput("core.open_file requires non-empty 'path'".into())
+                    })?;
+                let (canon_path, content) = host.read_workspace_file(rel_path)?;
+                let id = host.buffers.open_text(Some(canon_path.clone()), content)?;
+                host.buffers.set_active_buffer(id)?;
+                Ok(json!({
+                    "buffer_id": id.as_u64(),
+                    "path": rel_path,
+                }))
+            }),
+        );
+
         host
+    }
+
+    pub fn workspace_root(&self) -> Option<PathBuf> {
+        self.workspace_root
+            .read()
+            .expect("workspace_root lock poisoned")
+            .clone()
+    }
+
+    pub fn set_workspace_root(&self, workspace_root: Option<PathBuf>) {
+        *self
+            .workspace_root
+            .write()
+            .expect("workspace_root lock poisoned") = workspace_root;
     }
 
     pub fn buffers(&self) -> &Arc<BufferManager> {
@@ -400,4 +473,176 @@ impl BrickHost {
         self.bus.remove_brick(brick_id);
         removed
     }
+
+    fn resolve_workspace_path(&self, rel_path: &str) -> Result<(PathBuf, PathBuf), BrickError> {
+        let root = self
+            .workspace_root()
+            .ok_or_else(|| BrickError::NotFound("workspace root not configured".into()))?;
+
+        validate_relative_subpath(rel_path, true)?;
+
+        let canon_root = std::fs::canonicalize(&root).map_err(|err| {
+            BrickError::NotFound(format!(
+                "workspace root '{}' unavailable: {err}",
+                root.display()
+            ))
+        })?;
+
+        let candidate = if rel_path.is_empty() || rel_path == "." {
+            canon_root.clone()
+        } else {
+            canon_root.join(rel_path)
+        };
+
+        let canon_target = std::fs::canonicalize(&candidate).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                BrickError::NotFound(format!("path '{rel_path}' not found in workspace"))
+            } else {
+                BrickError::InvalidInput(format!("failed to resolve '{rel_path}': {err}"))
+            }
+        })?;
+
+        if !canon_target.starts_with(&canon_root) {
+            return Err(BrickError::InvalidInput(format!(
+                "path '{rel_path}' escapes workspace root"
+            )));
+        }
+
+        Ok((canon_root, canon_target))
+    }
+
+    fn list_workspace_dir(&self, rel_path: &str) -> Result<Vec<FsEntry>, BrickError> {
+        let (canon_root, canon_dir) = self.resolve_workspace_path(rel_path)?;
+        if !canon_dir.is_dir() {
+            return Err(BrickError::InvalidInput(format!(
+                "path '{rel_path}' is not a directory"
+            )));
+        }
+
+        let mut entries = Vec::new();
+        let read_dir = std::fs::read_dir(&canon_dir).map_err(|err| {
+            BrickError::Internal(format!("failed to list '{}': {err}", canon_dir.display()))
+        })?;
+
+        for item in read_dir {
+            let entry = item.map_err(|err| {
+                BrickError::Internal(format!("failed reading directory entry: {err}"))
+            })?;
+            let path = entry.path();
+            // Skip symlinks pointing outside workspace root to avoid leaking external entries.
+            if let Ok(canon_entry) = std::fs::canonicalize(&path) {
+                if !canon_entry.starts_with(&canon_root) {
+                    continue;
+                }
+            }
+            let metadata = std::fs::metadata(&path)
+                .or_else(|_| entry.metadata())
+                .map_err(|err| {
+                    BrickError::Internal(format!(
+                        "failed reading metadata for '{}': {err}",
+                        path.display()
+                    ))
+                })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = path
+                .strip_prefix(&canon_root)
+                .map_err(|_| BrickError::InvalidInput("entry outside workspace root".into()))?;
+            let posix_path = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+
+            entries.push(FsEntry {
+                name,
+                path: posix_path,
+                is_dir: metadata.is_dir(),
+                size_bytes: if metadata.is_dir() { 0 } else { metadata.len() },
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(entries)
+    }
+
+    fn read_workspace_file(&self, rel_path: &str) -> Result<(PathBuf, String), BrickError> {
+        let (_, canon_file) = self.resolve_workspace_path(rel_path)?;
+        let metadata = std::fs::metadata(&canon_file).map_err(|err| {
+            BrickError::Internal(format!("failed to stat '{rel_path}': {err}"))
+        })?;
+        if !metadata.is_file() {
+            return Err(BrickError::InvalidInput(format!(
+                "path '{rel_path}' is not a regular file"
+            )));
+        }
+        if metadata.len() > MAX_FS_READ_BYTES as u64 {
+            return Err(BrickError::InvalidInput(format!(
+                "file '{rel_path}' exceeds maximum size of {MAX_FS_READ_BYTES} bytes"
+            )));
+        }
+
+        let bytes = std::fs::read(&canon_file).map_err(|err| {
+            BrickError::Internal(format!("failed to read '{rel_path}': {err}"))
+        })?;
+        if bytes.len() > MAX_FS_READ_BYTES {
+            return Err(BrickError::InvalidInput(format!(
+                "file '{rel_path}' exceeds maximum size of {MAX_FS_READ_BYTES} bytes"
+            )));
+        }
+
+        let content = String::from_utf8(bytes).map_err(|_| {
+            BrickError::InvalidInput(format!("file '{rel_path}' is not valid UTF-8"))
+        })?;
+        Ok((canon_file, content))
+    }
+}
+
+/// Validates that `rel_path` is a relative path that never traverses above its root directory.
+pub(crate) fn validate_relative_subpath(
+    rel_path: &str,
+    allow_dot_root: bool,
+) -> Result<(), BrickError> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() && !allow_dot_root {
+        return Err(BrickError::InvalidInput("path must not be empty".into()));
+    }
+    if Path::new(rel_path).is_absolute()
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+    {
+        return Err(BrickError::InvalidInput(format!(
+            "absolute path '{rel_path}' is not allowed"
+        )));
+    }
+
+    let mut depth: usize = 0;
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(BrickError::InvalidInput(format!(
+                        "path '{rel_path}' escapes root directory"
+                    )));
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(BrickError::InvalidInput(format!(
+                    "path '{rel_path}' must be relative"
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }

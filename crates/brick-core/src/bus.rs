@@ -53,6 +53,7 @@ struct SubscriptionEntry {
 struct CommandEntry {
     owner_id: String,
     callback: CommandCallback,
+    internal: bool,
 }
 
 /// Decoupled pub/sub Event and Command Bus shared between `brick-core` and Bricks.
@@ -210,6 +211,26 @@ impl EventCommandBus {
         command: &str,
         callback: CommandCallback,
     ) -> Result<(), BrickError> {
+        self.register_command_with_kind(owner_id, command, callback, false)
+    }
+
+    /// Registers an internal core command excluded from public `command_count()`.
+    pub(crate) fn register_internal_command(
+        &self,
+        owner_id: &str,
+        command: &str,
+        callback: CommandCallback,
+    ) -> Result<(), BrickError> {
+        self.register_command_with_kind(owner_id, command, callback, true)
+    }
+
+    fn register_command_with_kind(
+        &self,
+        owner_id: &str,
+        command: &str,
+        callback: CommandCallback,
+        internal: bool,
+    ) -> Result<(), BrickError> {
         if command.trim().is_empty() {
             return Err(BrickError::InvalidInput(
                 "command name must not be empty".to_string(),
@@ -228,6 +249,7 @@ impl EventCommandBus {
             CommandEntry {
                 owner_id: owner_id.to_string(),
                 callback,
+                internal,
             },
         );
         Ok(())
@@ -271,9 +293,14 @@ impl EventCommandBus {
             .count()
     }
 
-    /// Returns the number of registered commands.
+    /// Returns the number of registered non-internal commands.
     pub fn command_count(&self) -> usize {
-        self.commands.read().expect("commands lock poisoned").len()
+        self.commands
+            .read()
+            .expect("commands lock poisoned")
+            .values()
+            .filter(|entry| !entry.internal)
+            .count()
     }
 }
 

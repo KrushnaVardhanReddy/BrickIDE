@@ -1,12 +1,73 @@
 use brick_ide_lib::{configure_builder, AppState};
 use brick_sdk::{BufferId, BufferSnapshot, TextEdit, UiSlot};
 use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::webview::InvokeRequest;
 use tauri::Manager;
 
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "brickide-bridge-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("failed to create temp workspace");
+        Self { path }
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_ui_brick(
+    workspace_root: &Path,
+    dir_name: &str,
+    brick_id: &str,
+    slot: &str,
+    html: &str,
+) -> PathBuf {
+    let brick_dir = workspace_root.join("bricks").join(dir_name);
+    fs::create_dir_all(brick_dir.join("ui")).unwrap();
+    fs::write(
+        brick_dir.join("brick.toml"),
+        format!(
+            r#"
+[brick]
+id = "{brick_id}"
+name = "{dir_name}"
+version = "0.1.0"
+tier = "ui"
+
+[ui]
+slot = "{slot}"
+title = "{dir_name}"
+priority = 5
+
+[permissions]
+capabilities = ["ui:slot"]
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(brick_dir.join("ui/index.html"), html).unwrap();
+    brick_dir
+}
+
 #[test]
-fn app_state_boots_with_initial_buffer_and_mounted_left_sidebar_brick() {
+fn app_state_boots_pure_with_initial_buffer_and_no_loaded_bricks() {
     let state = AppState::new();
 
     let buf = state
@@ -16,21 +77,90 @@ fn app_state_boots_with_initial_buffer_and_mounted_left_sidebar_brick() {
     assert!(!buf.content.is_empty());
     assert!(!buf.is_dirty);
 
+    let report = state.load_report();
+    assert!(report.loaded.is_empty(), "expected 0 loaded bricks, got {:?}", report.loaded);
+    assert!(report.skipped.is_empty(), "expected 0 skipped bricks, got {:?}", report.skipped);
+    assert!(report.failed.is_empty(), "expected 0 failed bricks, got {:?}", report.failed);
+
     let loaded = state.host().loaded_bricks();
     assert!(
-        loaded.iter().any(|id| id == "@official/word-counter"),
-        "expected @official/word-counter to be loaded, got {loaded:?}"
+        loaded.is_empty(),
+        "expected AppState::new() to start pure with 0 Bricks loaded, got {loaded:?}"
     );
 
-    let html = state.render_slot(UiSlot::LeftSidebar).unwrap();
-    assert!(html.contains("id=\"slot-left-sidebar\""));
-    assert!(html.contains("id=\"brick-official-word-counter\""));
-    assert!(html.contains("hx-post="));
-    assert!(html.contains("x-data="));
+    let left_html = state.render_slot(UiSlot::LeftSidebar).unwrap();
+    assert!(left_html.contains("id=\"slot-left-sidebar\""));
+    assert!(!left_html.contains("brick-official-word-counter"));
+
+    let right_html = state.render_slot(UiSlot::RightSidebar).unwrap();
+    assert!(right_html.contains("id=\"slot-right-sidebar\""));
+    assert!(!right_html.contains("brick-official-welcome-panel"));
 }
 
 #[test]
-fn typing_updates_buffer_emits_events_and_refreshes_left_sidebar_html() {
+fn app_state_with_workspace_loads_bricks_dynamically_without_hardcoding() {
+    let ws = TempWorkspace::new("custom-bricks");
+    write_ui_brick(
+        &ws.path,
+        "hello-brick",
+        "@test/hello-brick",
+        "LeftSidebar",
+        r#"<div class="brick-panel">Hello from disk</div>"#,
+    );
+
+    let state = AppState::with_workspace(&ws.path);
+    let loaded = state.host().loaded_bricks();
+    assert!(
+        loaded.iter().any(|id| id == "@test/hello-brick"),
+        "expected @test/hello-brick to be loaded, got {loaded:?}"
+    );
+    assert!(
+        !loaded.iter().any(|id| id == "@official/word-counter"),
+        "did not expect hardcoded @official/word-counter in isolated workspace: {loaded:?}"
+    );
+
+    let html = state.render_slot(UiSlot::LeftSidebar).unwrap();
+    assert!(html.contains("id=\"brick-test-hello-brick\""));
+    assert!(html.contains("Hello from disk"));
+}
+
+#[test]
+fn app_state_load_brick_from_path_loads_single_brick_explicitly() {
+    let ws = TempWorkspace::new("explicit-path");
+    let brick_dir = write_ui_brick(
+        &ws.path,
+        "explicit-brick",
+        "@test/explicit-brick",
+        "RightSidebar",
+        r#"<div class="brick-panel">Loaded explicitly</div>"#,
+    );
+
+    let state = AppState::new();
+    assert!(state.host().loaded_bricks().is_empty());
+
+    let loaded_id = state.load_brick_from_path(&brick_dir).unwrap();
+    assert_eq!(loaded_id, "@test/explicit-brick");
+
+    let loaded = state.host().loaded_bricks();
+    assert_eq!(loaded, vec!["@test/explicit-brick".to_string()]);
+    assert_eq!(state.load_report().loaded, vec!["@test/explicit-brick".to_string()]);
+
+    let right_html = state.render_slot(UiSlot::RightSidebar).unwrap();
+    assert!(right_html.contains("id=\"brick-test-explicit-brick\""));
+    assert!(right_html.contains("Loaded explicitly"));
+
+    let events = state.recent_events();
+    assert!(
+        events.iter().any(|e| e.topic == "brick:loaded"),
+        "expected brick:loaded event after explicit load, got {events:?}"
+    );
+
+    let missing_err = state.load_brick_from_path(ws.path.join("bricks/does-not-exist"));
+    assert!(missing_err.is_err());
+}
+
+#[test]
+fn typing_updates_buffer_emits_events_and_updates_active_buffer_endpoint() {
     let state = AppState::new();
     let initial = state.active_buffer().unwrap().unwrap();
 
@@ -56,31 +186,22 @@ fn typing_updates_buffer_emits_events_and_refreshes_left_sidebar_html() {
 
     let sink_topics = observed_topics.lock().unwrap().clone();
     assert!(sink_topics.contains(&"buffer:changed".to_string()));
-    assert!(sink_topics.contains(&"ui:slot_refresh".to_string()));
 
     let events = state.recent_events();
     assert!(
         events.iter().any(|e| e.topic == "buffer:changed"),
         "expected buffer:changed event, got {events:?}"
     );
-    assert!(
-        events.iter().any(|e| e.topic == "ui:slot_refresh"),
-        "expected ui:slot_refresh event, got {events:?}"
-    );
 
-    let html = state.render_slot(UiSlot::LeftSidebar).unwrap();
-    assert!(
-        html.contains(">4<"),
-        "expected word count 4 in LeftSidebar html: {html}"
-    );
-    assert!(
-        html.contains(">2<"),
-        "expected line count 2 in LeftSidebar html: {html}"
-    );
+    let active_json = state.handle_htmx_request("GET", "/buffers/active").unwrap();
+    let parsed: BufferSnapshot = serde_json::from_str(&active_json).unwrap();
+    assert_eq!(parsed.id, initial.id);
+    assert_eq!(parsed.content, "alpha beta gamma\ndelta");
+    assert!(parsed.is_dirty);
 }
 
 #[test]
-fn undo_redo_save_and_create_buffer_update_left_sidebar() {
+fn undo_redo_save_and_create_buffer_update_active_buffer_and_emit_refresh() {
     let state = AppState::new();
     let initial = state.active_buffer().unwrap().unwrap();
 
@@ -107,35 +228,76 @@ fn undo_redo_save_and_create_buffer_update_left_sidebar() {
     assert_ne!(created.id, initial.id);
     assert_eq!(created.content, "fresh buffer");
 
-    let html = state.render_slot(UiSlot::LeftSidebar).unwrap();
-    assert!(
-        html.contains(">2<"),
-        "expected word count 2 for new active buffer in LeftSidebar html: {html}"
-    );
+    let events = state.recent_events();
+    assert!(events.iter().any(|e| e.topic == "ui:slot_refresh"));
+
+    let active_json = state.handle_htmx_request("GET", "/buffers/active").unwrap();
+    let parsed: BufferSnapshot = serde_json::from_str(&active_json).unwrap();
+    assert_eq!(parsed.id, created.id);
+    assert_eq!(parsed.content, "fresh buffer");
 }
 
 #[test]
 fn dispatch_command_and_htmx_bridge_return_expected_fragments() {
+    let ws = TempWorkspace::new("htmx-bridge");
+    let left_dir = write_ui_brick(
+        &ws.path,
+        "left-panel",
+        "@test/left-panel",
+        "LeftSidebar",
+        r#"<div class="brick-panel">Left Panel</div>"#,
+    );
+    let right_dir = write_ui_brick(
+        &ws.path,
+        "right-panel",
+        "@test/right-panel",
+        "RightSidebar",
+        r#"<div class="brick-panel">Right Panel</div>"#,
+    );
+
     let state = AppState::new();
+    state.load_brick_from_path(&left_dir).unwrap();
+    state.load_brick_from_path(&right_dir).unwrap();
+
     let buf = state.active_buffer().unwrap().unwrap();
     state
         .set_buffer_content(buf.id, "brick one two".to_string())
         .unwrap();
 
-    let res = state
-        .dispatch_command("word_counter.recount", json!({}))
+    state
+        .host()
+        .bus()
+        .register_command(
+            "test-caller",
+            "test.echo",
+            Arc::new(|_, payload| Ok(json!({ "ok": true, "payload": payload }))),
+        )
         .unwrap();
-    assert_eq!(res["words"], 3);
-    assert_eq!(res["lines"], 1);
 
-    let slot_html = state
+    let res = state
+        .dispatch_command("test.echo", json!({ "count": 3 }))
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["payload"]["count"], 3);
+
+    let left_slot_html = state
         .handle_htmx_request("GET", "/slots/left-sidebar")
         .unwrap();
-    assert!(slot_html.contains("id=\"slot-left-sidebar\""));
-    assert!(slot_html.contains(">3<"));
+    assert!(left_slot_html.contains("id=\"slot-left-sidebar\""));
+    assert!(left_slot_html.contains("id=\"brick-test-left-panel\""));
+
+    let right_slot_html = state
+        .handle_htmx_request("GET", "/slots/right-sidebar")
+        .unwrap();
+    assert!(right_slot_html.contains("id=\"slot-right-sidebar\""));
+    assert!(right_slot_html.contains("id=\"brick-test-right-panel\""));
+
+    let active_json = state.handle_htmx_request("GET", "/buffers/active").unwrap();
+    let active: BufferSnapshot = serde_json::from_str(&active_json).unwrap();
+    assert_eq!(active.content, "brick one two");
 
     let cmd_html = state
-        .handle_htmx_request("POST", "/commands/word_counter.recount")
+        .handle_htmx_request("POST", "/commands/test.echo")
         .unwrap();
     assert!(cmd_html.contains("id=\"slot-left-sidebar\""));
 
@@ -182,7 +344,27 @@ fn ipc_call<T: serde::de::DeserializeOwned>(
 
 #[test]
 fn tauri_mock_ipc_commands_bridge_buffer_edits_and_htmx_swaps() {
-    let app = configure_builder(tauri::test::mock_builder(), AppState::new())
+    let ws = TempWorkspace::new("mock-ipc");
+    let left_dir = write_ui_brick(
+        &ws.path,
+        "left-panel",
+        "@test/left-panel",
+        "LeftSidebar",
+        r#"<div class="brick-panel">Left Panel</div>"#,
+    );
+    let right_dir = write_ui_brick(
+        &ws.path,
+        "right-panel",
+        "@test/right-panel",
+        "RightSidebar",
+        r#"<div class="brick-panel">Right Panel</div>"#,
+    );
+
+    let state = AppState::new();
+    state.load_brick_from_path(&left_dir).unwrap();
+    state.load_brick_from_path(&right_dir).unwrap();
+
+    let app = configure_builder(tauri::test::mock_builder(), state)
         .build(tauri::generate_context!())
         .expect("failed to build mock tauri app");
     let webview = match app.get_webview_window("main") {
@@ -217,7 +399,7 @@ fn tauri_mock_ipc_commands_bridge_buffer_edits_and_htmx_swaps() {
     assert_eq!(edited.content, "hello tauri htmx alpine");
     assert!(edited.is_dirty);
 
-    let html: String = ipc_call(
+    let left_html: String = ipc_call(
         &webview,
         "htmx_request",
         json!({
@@ -225,15 +407,37 @@ fn tauri_mock_ipc_commands_bridge_buffer_edits_and_htmx_swaps() {
             "path": "/slots/left-sidebar"
         }),
     );
-    assert!(html.contains("id=\"slot-left-sidebar\""));
-    assert!(html.contains(">4<"), "expected 4 words in IPC slot html: {html}");
+    assert!(left_html.contains("id=\"slot-left-sidebar\""));
+    assert!(left_html.contains("id=\"brick-test-left-panel\""));
 
-    // Ensure AppState managed inside Tauri recorded the event sequence.
+    let right_html: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({
+            "method": "GET",
+            "path": "/slots/right-sidebar"
+        }),
+    );
+    assert!(right_html.contains("id=\"slot-right-sidebar\""));
+    assert!(right_html.contains("id=\"brick-test-right-panel\""));
+
+    let active_json: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({
+            "method": "GET",
+            "path": "/buffers/active"
+        }),
+    );
+    let active_snap: BufferSnapshot = serde_json::from_str(&active_json).unwrap();
+    assert_eq!(active_snap.content, "hello tauri htmx alpine");
+    assert!(active_snap.is_dirty);
+
+    // Ensure AppState managed inside Tauri recorded lifecycle and buffer events.
     let managed = app.state::<AppState>();
-    assert!(managed
-        .recent_events()
-        .iter()
-        .any(|e| e.topic == "ui:slot_refresh"));
+    let events = managed.recent_events();
+    assert!(events.iter().any(|e| e.topic == "brick:loaded"));
+    assert!(events.iter().any(|e| e.topic == "buffer:changed"));
 }
 
 #[test]
@@ -248,4 +452,6 @@ fn ui_index_html_uses_htmx_and_alpine_without_node_pipeline() {
     assert!(html.contains("hx-target="));
     assert!(html.contains("x-data="));
     assert!(html.contains("slot-left-sidebar"));
+    assert!(html.contains("slot-right-sidebar"));
+    assert!(html.contains("/buffers/active"));
 }

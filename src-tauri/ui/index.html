@@ -61,7 +61,7 @@
     .workspace {
       flex: 1;
       display: grid;
-      grid-template-columns: 280px 1fr;
+      grid-template-columns: 280px 1fr 280px;
       min-height: 0;
     }
     .sidebar {
@@ -72,6 +72,10 @@
       display: flex;
       flex-direction: column;
       gap: 0.75rem;
+    }
+    .sidebar-right {
+      border-right: 0;
+      border-left: 1px solid var(--border);
     }
     .slot-label {
       font-size: 0.7rem;
@@ -271,6 +275,21 @@
         x-on:input.debounce.75ms="syncBuffer()"
       ></textarea>
     </section>
+
+    <aside class="sidebar sidebar-right">
+      <div class="slot-label">Slot: RightSidebar</div>
+      <div
+        id="slot-right-sidebar-host"
+        hx-get="/slots/right-sidebar"
+        hx-trigger="load, brick:slot-refresh from:body"
+        hx-target="#slot-right-sidebar-host"
+        hx-swap="innerHTML"
+      >
+        <div id="slot-right-sidebar">
+          <div class="brick-panel">Loading RightSidebar Bricks...</div>
+        </div>
+      </div>
+    </aside>
   </main>
 
   <footer class="statusbar">
@@ -290,7 +309,12 @@
           return;
         }
         const path = evt.detail?.pathInfo?.requestPath || "";
-        if (!path.startsWith("/slots/") && !path.startsWith("/commands/") && path !== "/events") {
+        if (
+          !path.startsWith("/slots/") &&
+          !path.startsWith("/commands/") &&
+          path !== "/events" &&
+          path !== "/buffers/active"
+        ) {
           return;
         }
         evt.preventDefault();
@@ -305,6 +329,9 @@
         tauri.core
           .invoke("htmx_request", { method: method, path: path })
           .then(function (html) {
+            if (swapStyle === "none") {
+              return;
+            }
             if (window.htmx && target) {
               window.htmx.swap(target, html, { swapStyle: swapStyle });
             } else if (target) {
@@ -337,8 +364,13 @@
             await tauri.event.listen("ui:slot_refresh", () => {
               document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
             });
-            await tauri.event.listen("brick:event", () => {
+            await tauri.event.listen("brick:event", (event) => {
               document.body.dispatchEvent(new CustomEvent("brick:event"));
+              const topic = event && event.payload && event.payload.topic;
+              if (typeof topic === "string" && topic.length > 0) {
+                const domTopic = "brick:" + topic.replace(/:/g, "-");
+                window.dispatchEvent(new CustomEvent(domTopic, { detail: event.payload }));
+              }
             });
           }
 

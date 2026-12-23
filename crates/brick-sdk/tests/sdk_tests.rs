@@ -1,7 +1,9 @@
 use brick_sdk::{
     BrickContext, BrickError, BrickExtension, BrickManifest, BrickTier, BufferId, BufferSnapshot,
-    Capability, HtmlFragment, SubscriptionId, TextEdit, UiSlot,
+    Capability, FsEntry, HtmlFragment, RestartPolicy, SidecarConfig, SubscriptionId, TextEdit,
+    UiSlot, WasmConfig,
 };
+use std::path::PathBuf;
 
 #[test]
 fn parse_valid_brick_manifest() {
@@ -171,6 +173,20 @@ impl BrickContext for DummyCtx {
     fn request_slot_refresh(&self, _slot: UiSlot) -> Result<(), BrickError> {
         self.require_capability(Capability::UiSlot)
     }
+
+    fn workspace_root(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn fs_list_dir(&self, _rel_path: &str) -> Result<Vec<FsEntry>, BrickError> {
+        self.require_capability(Capability::FsRead)?;
+        Ok(Vec::new())
+    }
+
+    fn fs_read_file(&self, _rel_path: &str) -> Result<String, BrickError> {
+        self.require_capability(Capability::FsRead)?;
+        Err(BrickError::NotFound("no workspace".into()))
+    }
 }
 
 struct MinimalExtension;
@@ -238,4 +254,293 @@ tier = "ui"
             "expected InvalidManifest for '{reserved_id}', got {err:?}"
         );
     }
+}
+
+#[test]
+fn parse_extended_manifest_defaults_and_tier_configs() {
+    let ui_manifest = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@official/welcome-panel"
+version = "0.1.0"
+tier = "ui"
+
+[ui]
+slot = "RightSidebar"
+
+[permissions]
+capabilities = ["ui:slot"]
+"#,
+    )
+    .unwrap();
+    assert!(ui_manifest.brick.enabled);
+    assert_eq!(ui_manifest.ui.as_ref().unwrap().entry, None);
+    assert_eq!(ui_manifest.ui.as_ref().unwrap().entry_or_default(), "ui/index.html");
+    assert_eq!(ui_manifest.wasm, None);
+    assert_eq!(ui_manifest.sidecar, None);
+
+    let wasm_manifest = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@official/file-explorer"
+version = "0.1.0"
+tier = "wasm"
+enabled = false
+
+[wasm]
+entry = "custom/explorer.wasm"
+memory_limit_bytes = 8388608
+fuel_limit = 1000000
+
+[permissions]
+capabilities = ["fs:read"]
+"#,
+    )
+    .unwrap();
+    assert!(!wasm_manifest.brick.enabled);
+    assert_eq!(
+        wasm_manifest.wasm,
+        Some(WasmConfig {
+            entry: "custom/explorer.wasm".to_string(),
+            memory_limit_bytes: 8_388_608,
+            fuel_limit: 1_000_000,
+        })
+    );
+
+    let wasm_default_manifest = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@official/wasm-default"
+version = "0.1.0"
+tier = "wasm"
+
+[wasm]
+"#,
+    )
+    .unwrap();
+    assert_eq!(wasm_default_manifest.wasm, Some(WasmConfig::default()));
+
+    let sidecar_manifest = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@official/git-status-sidecar"
+version = "0.1.0"
+tier = "sidecar"
+
+[ui]
+slot = "RightSidebar"
+priority = 30
+
+[permissions]
+capabilities = ["sidecar:spawn", "fs:read", "ui:slot"]
+
+[sidecar]
+command = "./bin/server"
+args = ["--stdio"]
+startup_timeout_ms = 3000
+restart_policy = "on_failure"
+
+[sidecar.env]
+GIT_OPTIONAL_LOCKS = "0"
+"#,
+    )
+    .unwrap();
+    let sidecar = sidecar_manifest.sidecar.unwrap();
+    assert_eq!(sidecar.command, "./bin/server");
+    assert_eq!(sidecar.args, vec!["--stdio".to_string()]);
+    assert_eq!(sidecar.startup_timeout_ms, 3000);
+    assert_eq!(sidecar.restart_policy, RestartPolicy::OnFailure);
+    assert_eq!(
+        sidecar.env.get("GIT_OPTIONAL_LOCKS").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        SidecarConfig {
+            command: "./bin/server".into(),
+            args: vec![],
+            env: Default::default(),
+            startup_timeout_ms: 5000,
+            restart_policy: RestartPolicy::Never,
+        }
+        .restart_policy,
+        RestartPolicy::Never
+    );
+}
+
+#[test]
+fn validate_rejects_mismatched_tier_tables_and_capabilities() {
+    // Tier 1 cannot declare [wasm] or [sidecar]
+    let ui_with_wasm = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/ui-wasm"
+version = "0.1.0"
+tier = "ui"
+
+[wasm]
+entry = "plugin.wasm"
+"#,
+    );
+    assert!(matches!(ui_with_wasm, Err(BrickError::InvalidManifest(_))));
+
+    let ui_with_sidecar = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/ui-sidecar"
+version = "0.1.0"
+tier = "ui"
+
+[sidecar]
+command = "./bin/server"
+"#,
+    );
+    assert!(matches!(ui_with_sidecar, Err(BrickError::InvalidManifest(_))));
+
+    // Tier 2 cannot declare [sidecar] or request sidecar:spawn / terminal:exec
+    let wasm_with_sidecar = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/wasm-sidecar"
+version = "0.1.0"
+tier = "wasm"
+
+[sidecar]
+command = "./bin/server"
+"#,
+    );
+    assert!(matches!(wasm_with_sidecar, Err(BrickError::InvalidManifest(_))));
+
+    for cap in ["sidecar:spawn", "terminal:exec"] {
+        let wasm_priv = BrickManifest::from_toml(&format!(
+            r#"
+[brick]
+id = "@test/wasm-priv"
+version = "0.1.0"
+tier = "wasm"
+
+[permissions]
+capabilities = ["{cap}"]
+"#
+        ));
+        assert!(
+            matches!(wasm_priv, Err(BrickError::InvalidManifest(_))),
+            "expected InvalidManifest for wasm requesting {cap}"
+        );
+    }
+
+    // Tier 3 cannot declare [wasm], must include [sidecar] with non-empty command, and must request sidecar:spawn
+    let sidecar_with_wasm = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/sidecar-wasm"
+version = "0.1.0"
+tier = "sidecar"
+
+[permissions]
+capabilities = ["sidecar:spawn"]
+
+[wasm]
+entry = "plugin.wasm"
+
+[sidecar]
+command = "./bin/server"
+"#,
+    );
+    assert!(matches!(sidecar_with_wasm, Err(BrickError::InvalidManifest(_))));
+
+    let sidecar_missing_table = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/sidecar-no-table"
+version = "0.1.0"
+tier = "sidecar"
+
+[permissions]
+capabilities = ["sidecar:spawn"]
+"#,
+    );
+    assert!(matches!(
+        sidecar_missing_table,
+        Err(BrickError::InvalidManifest(_))
+    ));
+
+    let sidecar_empty_cmd = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/sidecar-empty-cmd"
+version = "0.1.0"
+tier = "sidecar"
+
+[permissions]
+capabilities = ["sidecar:spawn"]
+
+[sidecar]
+command = "   "
+"#,
+    );
+    assert!(matches!(
+        sidecar_empty_cmd,
+        Err(BrickError::InvalidManifest(_))
+    ));
+
+    let sidecar_missing_cap = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/sidecar-no-cap"
+version = "0.1.0"
+tier = "sidecar"
+
+[permissions]
+capabilities = ["fs:read"]
+
+[sidecar]
+command = "./bin/server"
+"#,
+    );
+    assert!(matches!(
+        sidecar_missing_cap,
+        Err(BrickError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn fs_entry_serializes_and_brick_context_fs_methods_enforce_fs_read() {
+    let entry = FsEntry {
+        name: "main.rs".to_string(),
+        path: "src/main.rs".to_string(),
+        is_dir: false,
+        size_bytes: 128,
+    };
+    let json_str = serde_json::to_string(&entry).unwrap();
+    let decoded: FsEntry = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(decoded, entry);
+
+    let denied_ctx = DummyCtx {
+        id: "@test/no-fs",
+        caps: vec![Capability::BufferRead],
+    };
+    assert_eq!(
+        denied_ctx.fs_list_dir("."),
+        Err(BrickError::PermissionDenied {
+            brick_id: "@test/no-fs".into(),
+            capability: Capability::FsRead,
+        })
+    );
+    assert_eq!(
+        denied_ctx.fs_read_file("Cargo.toml"),
+        Err(BrickError::PermissionDenied {
+            brick_id: "@test/no-fs".into(),
+            capability: Capability::FsRead,
+        })
+    );
+
+    let allowed_ctx = DummyCtx {
+        id: "@test/with-fs",
+        caps: vec![Capability::FsRead],
+    };
+    assert!(allowed_ctx.fs_list_dir(".").is_ok());
+    assert!(matches!(
+        allowed_ctx.fs_read_file("Cargo.toml"),
+        Err(BrickError::NotFound(_))
+    ));
 }

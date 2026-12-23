@@ -1,7 +1,8 @@
 use crate::{
-    BrickError, BrickEvent, BufferId, BufferSnapshot, Capability, HtmlFragment, SubscriptionId,
-    TextEdit, UiSlot,
+    BrickError, BrickEvent, BufferId, BufferSnapshot, Capability, FsEntry, HtmlFragment,
+    SubscriptionId, TextEdit, UiSlot,
 };
+use std::path::PathBuf;
 
 /// Capability-scoped handle passed to a Brick by `brick-core`.
 pub trait BrickContext: Send + Sync {
@@ -50,6 +51,15 @@ pub trait BrickContext: Send + Sync {
 
     /// Requests a UI slot refresh for this Brick (requires `ui:slot`).
     fn request_slot_refresh(&self, slot: UiSlot) -> Result<(), BrickError>;
+
+    /// Returns the configured workspace root path, if any.
+    fn workspace_root(&self) -> Option<PathBuf>;
+
+    /// Lists entries in a workspace-relative directory (requires `fs:read`).
+    fn fs_list_dir(&self, rel_path: &str) -> Result<Vec<FsEntry>, BrickError>;
+
+    /// Reads a workspace-relative UTF-8 text file (requires `fs:read`).
+    fn fs_read_file(&self, rel_path: &str) -> Result<String, BrickError>;
 }
 
 /// Core extension contract implemented by Bricks.

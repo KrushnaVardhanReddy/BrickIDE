@@ -124,3 +124,13 @@ impl HtmlFragment {
         self.0
     }
 }
+
+/// Workspace file or directory entry returned by [`crate::BrickContext::fs_list_dir`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    /// Workspace-relative POSIX path (e.g. `"src/main.rs"`).
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}

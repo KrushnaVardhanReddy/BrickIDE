@@ -1,9 +1,9 @@
-use crate::word_counter::{WordCounterBrick, WORD_COUNTER_MANIFEST};
+use brick_core::loader::{BrickLoader, DiscoveryConfig, LoadReport};
 use brick_core::BrickHost;
 use brick_sdk::{BrickEvent, BufferId, BufferSnapshot, TextEdit, UiSlot};
 use serde_json::json;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 const MAX_RECENT_EVENTS: usize = 100;
@@ -17,6 +17,7 @@ struct AppStateInner {
     host: Arc<BrickHost>,
     events: Mutex<VecDeque<BrickEvent>>,
     event_sink: RwLock<Option<EventSink>>,
+    load_report: RwLock<LoadReport>,
 }
 
 /// Shared Tauri application state bridging the webview UI to [`BrickHost`].
@@ -32,13 +33,47 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// Boots `BrickHost`, subscribes the UI event bridge, mounts starter Bricks, and opens an initial buffer.
+    /// Boots a pure `BrickHost` with no Bricks loaded and opens an initial untitled buffer.
     pub fn new() -> Self {
-        let host = BrickHost::new();
+        let state = Self::init_with_host(BrickHost::new());
+        state
+            .inner
+            .host
+            .buffers()
+            .create_untitled(INITIAL_BUFFER_TEXT)
+            .expect("failed to create initial untitled buffer");
+        state
+    }
+
+    /// Boots `BrickHost` rooted at `workspace_root`, loads discovered Bricks via [`BrickLoader`], and opens an initial buffer.
+    pub fn with_workspace(workspace_root: impl Into<PathBuf>) -> Self {
+        let workspace_root = workspace_root.into();
+        let state = Self::init_with_host(BrickHost::with_workspace(&workspace_root));
+
+        let config = DiscoveryConfig::with_workspace(&workspace_root);
+        let report = BrickLoader::load_all(&state.inner.host, &config);
+        *state
+            .inner
+            .load_report
+            .write()
+            .expect("load_report lock poisoned") = report;
+
+        state
+            .inner
+            .host
+            .buffers()
+            .create_untitled(INITIAL_BUFFER_TEXT)
+            .expect("failed to create initial untitled buffer");
+
+        state
+    }
+
+    fn init_with_host(host: Arc<BrickHost>) -> Self {
         let inner = Arc::new(AppStateInner {
             host,
             events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
             event_sink: RwLock::new(None),
+            load_report: RwLock::new(LoadReport::default()),
         });
 
         let weak_inner = Arc::downgrade(&inner);
@@ -71,18 +106,29 @@ impl AppState {
             )
             .expect("failed to subscribe tauri-ui-bridge");
 
-        inner
-            .host
-            .load_brick_from_toml(WORD_COUNTER_MANIFEST, Arc::new(WordCounterBrick::new()))
-            .expect("failed to load built-in word-counter brick");
-
-        inner
-            .host
-            .buffers()
-            .create_untitled(INITIAL_BUFFER_TEXT)
-            .expect("failed to create initial untitled buffer");
-
         Self { inner }
+    }
+
+    /// Explicitly loads a single Brick package directory into the host, returning its Brick ID.
+    pub fn load_brick_from_path(&self, brick_dir: impl AsRef<Path>) -> Result<String, String> {
+        let brick_id = BrickLoader::load_from_dir(&self.inner.host, brick_dir.as_ref())
+            .map_err(|err| err.to_string())?;
+        self.inner
+            .load_report
+            .write()
+            .expect("load_report lock poisoned")
+            .loaded
+            .push(brick_id.clone());
+        Ok(brick_id)
+    }
+
+    /// Returns the [`LoadReport`] tracking Bricks loaded into this state.
+    pub fn load_report(&self) -> LoadReport {
+        self.inner
+            .load_report
+            .read()
+            .expect("load_report lock poisoned")
+            .clone()
     }
 
     /// Registers a callback invoked whenever an Event Bus event is published.
@@ -256,7 +302,7 @@ impl AppState {
             .map_err(|err| err.to_string())
     }
 
-    /// Routes an HTMX HTTP-style request (`GET /slots/...`, `POST /commands/...`, `GET /events`) to HTML fragments.
+    /// Routes an HTMX HTTP-style request (`GET /slots/...`, `GET /buffers/active`, `POST /commands/...`, `GET /events`) to HTML fragments or JSON.
     pub fn handle_htmx_request(&self, method: &str, path: &str) -> Result<String, String> {
         let method = method.trim().to_ascii_uppercase();
         let clean_path = path.split('?').next().unwrap_or(path).trim();
@@ -268,6 +314,10 @@ impl AppState {
             }
             if clean_path == "/events" {
                 return Ok(self.render_events_fragment());
+            }
+            if clean_path == "/buffers/active" {
+                let snap = self.active_buffer()?;
+                return serde_json::to_string(&snap).map_err(|err| err.to_string());
             }
         }
 
