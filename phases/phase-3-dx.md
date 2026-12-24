@@ -3,11 +3,12 @@
 
 ## Key Deliverables
 - **`brick` CLI crate**: a thin `brick-cli` binary reusing `brick-core` loaders —
-  `brick install/remove/list`, `brick load/unload`, `brick slot`, `brick new <name>`
-  scaffolding, and `brick install @official/essentials` pack onboarding. The
-  installer/registry plumbing already lives in `brick-core::loader`.
-- **CI**: GitHub Actions running `make check` plus `cargo build -p brick-ide` on every
-  PR (repo hygiene — untracked build artifacts — lands with the 003 ship).
+  `brick install/remove/list`, `brick enable/disable`, `brick load/unload`, `brick slot`,
+  `brick new <name>` scaffolding, and `brick install @official/essentials` pack onboarding.
+  The installer/registry plumbing already lives in `brick-core::loader`.
+- **CI & Release Automation**: build on the basic GitHub Actions CI from `011` (`make check`
+  + `cargo build -p brick-ide`) with brick template checks, PR automation, and
+  cross-platform release packaging.
 - **Brick Scaffolding (`brick new <name>` / `cargo-generate` Template)**:
   working `brick.toml`, starter `brick-sdk` Rust/WASM or UI-only layout, and tests in
   seconds.

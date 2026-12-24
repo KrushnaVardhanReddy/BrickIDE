@@ -42,6 +42,9 @@ adapters should disappear at the same time.
   with the shell's own inline `<script>`/`<style>` served under `'self'` via a build-time
   externalization (`ui/shell.js`, `ui/shell.css`) — no `unsafe-eval` anywhere and inline
   Alpine expressions keep working because Alpine itself stays a `'self'` script asset.
+  Vendored ES modules (such as the `008` CodeMirror editor island) must be loaded as
+  external `'self'` `<script type="module" src="...">` assets rather than inline module
+  blocks.
 
 ### 3. Manifest contract (`brick-sdk`)
 

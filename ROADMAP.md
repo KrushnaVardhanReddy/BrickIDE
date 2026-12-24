@@ -31,7 +31,7 @@ are queued below, one Spec-TDD-LocalAIReview loop each, in this order.
 | `008-editor-island-brick` | Official editor island brick (CodeMirror) | 2C | Real code editor in `MainEditor` as a swappable Tier 1 island brick |
 | `009-workspace-lifecycle` | Workspace watcher + `core.set_workspace` | 2C | Open/change folder at runtime; `workspace:file_changed` refreshes explorer/git bricks |
 | `010-search-and-replace` | Buffer + workspace search and replace | 2C | Ctrl+F buffer find/replace; find-in-files via the `@official/search` brick with click-through to matches |
-| `011-polish-release-window` | Dirty-close guards, session restore, polish, QA window | 2C | No silent data loss; workspace/buffers restored on launch; release mechanics executed |
+| `011-polish-release-window` | Dirty-close guards, session restore, `disabled_bricks` + `--safe-mode`, CI, polish, QA window | 2C | No silent data loss; workspace/buffers/disabled-bricks restored on launch; `--safe-mode`/`--no-bricks` boots clean; green CI + release mechanics executed |
 
 Rationale for the order: 003–005 complete the shell so the app feels like an editor
 before anything else is built on top; 006 unblocks real terminal/LSP/AI bricks;

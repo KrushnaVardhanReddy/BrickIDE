@@ -46,11 +46,13 @@ into three sub-phases.
   brick rendering find-in-files results in the Modal slot with click-through reveal;
   buffer-local find/replace ships inside the editor island via the same core command.
 - **011 Polish + release window**: dirty-close confirm guards (tab/menu/quit paths),
-  session continuity (workspace + open buffers restored on launch), status bar cursor /
-  file / language segments, menu and Escape/overlay polish, dogfood-driven QA with
-  test-first bug fixes, and the release mechanics (bundling on, `CHANGELOG.md`,
-  tag `v0.1.0`). Completing 011 completes Phase 2 and triggers the release gates in
-  ROADMAP.
+  session continuity (workspace + open buffers + `disabled_bricks` restored on launch,
+  plus `--safe-mode` / `--no-bricks` clean startup to temporarily stop bricks without
+  uninstalling), status bar cursor / file / language segments, menu and Escape/overlay
+  polish, dogfood-driven QA with test-first bug fixes, minimal GitHub Actions CI
+  (`make check` + `cargo build -p brick-ide` on PRs/`main`), and the release mechanics
+  (bundling on, `CHANGELOG.md`, tag `v0.1.0`). Completing 011 completes Phase 2 and
+  triggers the release gates in ROADMAP.
 - **Essentials pack**: promote `@official/file-explorer`, editor island, search,
   terminal (streaming sidecar over PTY), git status, and starter AI chat into the
   installable `@official/essentials` pack consumed by the Phase 3 `brick` CLI
