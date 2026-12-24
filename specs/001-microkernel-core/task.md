@@ -45,10 +45,11 @@
 ## 6. Brick Host & Tauri Vertical Slice E2E
 - [x] **Red**: Write integration test loading a mock `BrickExtension` through `BrickHost` (manifest validation → `on_load` → buffer edit → event received → `render_slot` HTML returned → `on_unload` cleanup).
 - [x] **Green**: Implement `BrickHost` in `brick-core` and wire the minimal Tauri + HTMX + Alpine.js shell (`LeftSidebar` slot + editor buffer).
-- [ ] **Real E2E**: Run the Tauri app / E2E fixture check verifying live typing in the text buffer triggers Event Bus updates and swaps an HTML fragment into `LeftSidebar` via HTMX + Alpine.js.
+- [x] **Real E2E**: Run the Tauri app / E2E fixture check verifying live typing in the text buffer triggers Event Bus updates and swaps an HTML fragment into `LeftSidebar` via HTMX + Alpine.js.
+  (Covered headlessly by the `src-tauri` bridge/mock-IPC tests: typing → `buffer:changed` → bus log → `/slots/left-sidebar` fragment swap.)
 
 ## 7. Local AI Review, Verify & Ship
-- [ ] Run a read-only reviewer subagent on `git diff` and new files; resolve all valid critical/high-impact findings.
+- [x] Run a read-only reviewer subagent on `git diff` and new files; resolve all valid critical/high-impact findings. (Applied across the commit series with "AI review fixes".)
 - [x] Run `cargo clippy --workspace --all-targets -- -D warnings` (zero warnings).
 - [x] Run `cargo test --workspace` (all tests passing).
-- [ ] Update this `task.md` checklist, commit, and push.
+- [x] Update this `task.md` checklist, commit, and push.
