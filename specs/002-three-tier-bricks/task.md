@@ -67,13 +67,13 @@
   - Launch the desktop app (`make run` / `cargo tauri dev` or headless webview check) and verify live UI slot rendering, buffer typing → Tier 1 word count, Tier 2 file explorer/todo scan, and Tier 3 git status/mini terminal execution
 
 ## 8. Pure Core Startup, Slot Overrides & Tier 1 Theme Bricks (TDD + Real E2E)
-- [ ] **Pure Core Startup & Explicit Load/Unload (TDD)**:
+- [x] **Pure Core Startup & Explicit Load/Unload (TDD)**:
   - **Red**: Write failing tests verifying `BrickHost` / `AppState` starts with zero loaded Bricks, `BrickLoader::discover()` populates the available-Brick catalog without activating Bricks, and explicit load/unload APIs + CLI (`brick load`, `brick unload`) + UI endpoints (`GET /bricks`, `POST /bricks/load`, `POST /bricks/unload`) activate and cleanly tear down Tier 1/2/3 Bricks.
   - **Green**: Separate `discover()` from auto-load at startup, wire UI Brick Manager controls and CLI `load`/`unload` commands.
-- [ ] **User-Controlled Slot Placement (TDD)**:
+- [x] **User-Controlled Slot Placement (TDD)**:
   - **Red**: Write failing tests verifying manifest `[ui].slot` is treated as a default/suggestion, `set_brick_slot(brick_id, UiSlot)` / `clear_brick_slot(brick_id)` overrides placement to any `UiSlot` (`LeftSidebar`, `RightSidebar`, `BottomPanel`, `StatusBar`, `MainEditor`, `CommandPalette`, `Modal`), emits `ui:slot_refresh` + `brick:slot_changed`, persists in user config, and Tier 1/2/3 adapters render into the effective mounted slot.
   - **Green**: Implement slot override tracking & persistence in `SlotManager`/`BrickHost`, update adapters to render for effective slots, and add UI slot selector (`POST /bricks/slot`) + CLI `brick slot`.
-- [ ] **Tier 1 Theme Bricks (TDD + E2E)**:
+- [x] **Tier 1 Theme Bricks (TDD + E2E)**:
   - **Red**: Write failing tests verifying a Tier 1 Theme Brick dynamically swaps CSS custom properties (`--bg`, `--panel`, `--panel-alt`, `--border`, `--text`, `--muted`, `--accent`, etc.) on load/switch, keeps only one theme override active at a time, and reverts `:root` custom properties cleanly on unload.
   - **Green**: Create `bricks/theme-nord/` (`@official/theme-nord`) Tier 1 Theme Brick and wire dynamic `#brick-theme-vars` CSS custom-property injection/revert in `src-tauri/ui/index.html`.
 - [ ] **Real E2E Check**: Verify pure startup (empty slots), loading Bricks via UI/CLI, moving a Brick across `UiSlot`s live, and swapping/unloading `@official/theme-nord` in the running desktop shell.

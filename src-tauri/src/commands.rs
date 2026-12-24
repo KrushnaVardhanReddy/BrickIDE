@@ -1,4 +1,4 @@
-use crate::state::AppState;
+use crate::state::{AppState, BrickSummary};
 use brick_sdk::{BrickEvent, BufferId, BufferSnapshot, TextEdit, UiSlot};
 use tauri::State;
 
@@ -71,11 +71,36 @@ pub fn htmx_request(
     state: State<'_, AppState>,
     method: String,
     path: String,
+    params: Option<serde_json::Value>,
 ) -> Result<String, String> {
-    state.handle_htmx_request(&method, &path)
+    state.handle_htmx_request_with_params(&method, &path, params)
 }
 
 #[tauri::command]
 pub fn get_recent_events(state: State<'_, AppState>) -> Vec<BrickEvent> {
     state.recent_events()
+}
+
+#[tauri::command]
+pub fn list_bricks(state: State<'_, AppState>) -> Vec<BrickSummary> {
+    state.list_bricks()
+}
+
+#[tauri::command]
+pub fn load_brick(state: State<'_, AppState>, brick_id: String) -> Result<BrickSummary, String> {
+    state.load_brick(&brick_id)
+}
+
+#[tauri::command]
+pub fn unload_brick(state: State<'_, AppState>, brick_id: String) -> Result<(), String> {
+    state.unload_brick(&brick_id)
+}
+
+#[tauri::command]
+pub fn set_brick_slot(
+    state: State<'_, AppState>,
+    brick_id: String,
+    slot: Option<UiSlot>,
+) -> Result<BrickSummary, String> {
+    state.set_brick_slot(&brick_id, slot)
 }

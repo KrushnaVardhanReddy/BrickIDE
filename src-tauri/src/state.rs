@@ -1,23 +1,53 @@
-use brick_core::loader::{BrickLoader, DiscoveryConfig, LoadReport};
+use brick_core::loader::{
+    confine_package_path, BrickLoader, BrickUserConfig, DiscoveredBrick, DiscoveryConfig,
+    LoadReport,
+};
 use brick_core::BrickHost;
-use brick_sdk::{BrickEvent, BufferId, BufferSnapshot, TextEdit, UiSlot};
+use brick_sdk::{
+    BrickEvent, BrickManifest, BrickTier, BufferId, BufferSnapshot, TextEdit, UiSlot,
+    DEFAULT_UI_ENTRY,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 const MAX_RECENT_EVENTS: usize = 100;
 const INITIAL_BUFFER_TEXT: &str =
-    "Welcome to BrickIDE!\nType here to test live Buffer -> EventBus -> HTMX LeftSidebar updates.\n";
+    "Welcome to BrickIDE!\nType here to test live Buffer -> EventBus -> HTMX updates.\n";
 
 /// Callback invoked whenever a [`BrickEvent`] is published on the core bus.
 pub type EventSink = Arc<dyn Fn(&BrickEvent) + Send + Sync>;
+
+/// Serializable summary of a discovered or loaded Brick exposed to the Brick Manager UI and IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrickSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub tier: BrickTier,
+    pub enabled: bool,
+    pub loaded: bool,
+    pub default_slot: Option<UiSlot>,
+    pub active_slot: Option<UiSlot>,
+    pub slot_override: Option<UiSlot>,
+    pub path: Option<String>,
+    pub is_theme: bool,
+    pub error: Option<String>,
+}
 
 struct AppStateInner {
     host: Arc<BrickHost>,
     events: Mutex<VecDeque<BrickEvent>>,
     event_sink: RwLock<Option<EventSink>>,
     load_report: RwLock<LoadReport>,
+    discovery_config: RwLock<DiscoveryConfig>,
+    catalog: RwLock<Vec<DiscoveredBrick>>,
+    loaded_dirs: RwLock<HashMap<String, PathBuf>>,
+    active_theme_brick: RwLock<Option<String>>,
+    config_path: RwLock<Option<PathBuf>>,
 }
 
 /// Shared Tauri application state bridging the webview UI to [`BrickHost`].
@@ -35,7 +65,7 @@ impl Default for AppState {
 impl AppState {
     /// Boots a pure `BrickHost` with no Bricks loaded and opens an initial untitled buffer.
     pub fn new() -> Self {
-        let state = Self::init_with_host(BrickHost::new());
+        let state = Self::init_with_host(BrickHost::new(), DiscoveryConfig::default(), None);
         state
             .inner
             .host
@@ -45,19 +75,32 @@ impl AppState {
         state
     }
 
-    /// Boots `BrickHost` rooted at `workspace_root`, loads discovered Bricks via [`BrickLoader`], and opens an initial buffer.
+    /// Boots `BrickHost` rooted at `workspace_root`, discovers available Bricks without auto-loading them, and opens an initial buffer.
     pub fn with_workspace(workspace_root: impl Into<PathBuf>) -> Self {
         let workspace_root = workspace_root.into();
-        let state = Self::init_with_host(BrickHost::with_workspace(&workspace_root));
-
         let config = DiscoveryConfig::with_workspace(&workspace_root);
-        let report = BrickLoader::load_all(&state.inner.host, &config);
-        *state
-            .inner
-            .load_report
-            .write()
-            .expect("load_report lock poisoned") = report;
+        Self::with_discovery(Some(workspace_root), config, None)
+    }
 
+    /// Boots `BrickHost` with explicit discovery and optional persisted user config path, keeping startup pure (0 Bricks loaded).
+    pub fn with_discovery(
+        workspace_root: Option<PathBuf>,
+        discovery_config: DiscoveryConfig,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        let host = match &workspace_root {
+            Some(root) => BrickHost::with_workspace(root),
+            None => BrickHost::new(),
+        };
+        let state = Self::init_with_host(host, discovery_config, config_path.clone());
+
+        if let Some(path) = &config_path {
+            if let Ok(user_cfg) = BrickUserConfig::load_from_path(path) {
+                let _ = user_cfg.apply_to_host(&state.inner.host);
+            }
+        }
+
+        let _ = state.discover_bricks();
         state
             .inner
             .host
@@ -68,12 +111,21 @@ impl AppState {
         state
     }
 
-    fn init_with_host(host: Arc<BrickHost>) -> Self {
+    fn init_with_host(
+        host: Arc<BrickHost>,
+        discovery_config: DiscoveryConfig,
+        config_path: Option<PathBuf>,
+    ) -> Self {
         let inner = Arc::new(AppStateInner {
             host,
             events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
             event_sink: RwLock::new(None),
             load_report: RwLock::new(LoadReport::default()),
+            discovery_config: RwLock::new(discovery_config),
+            catalog: RwLock::new(Vec::new()),
+            loaded_dirs: RwLock::new(HashMap::new()),
+            active_theme_brick: RwLock::new(None),
+            config_path: RwLock::new(config_path),
         });
 
         let weak_inner = Arc::downgrade(&inner);
@@ -109,17 +161,306 @@ impl AppState {
         Self { inner }
     }
 
+    /// Scans configured plugin roots and updates the discovered-Brick catalog without loading any Bricks.
+    pub fn discover_bricks(&self) -> Vec<DiscoveredBrick> {
+        let config = self
+            .inner
+            .discovery_config
+            .read()
+            .expect("discovery_config lock poisoned")
+            .clone();
+        let has_roots =
+            config.workspace_root.is_some() || config.resolve_user_plugins_dir().is_some();
+        let discovered = if has_roots {
+            BrickLoader::discover(&config)
+        } else {
+            Vec::new()
+        };
+        *self.inner.catalog.write().expect("catalog lock poisoned") = discovered.clone();
+        discovered
+    }
+
+    /// Lists all discovered and loaded Bricks with their current lifecycle, slot, and theme metadata.
+    pub fn list_bricks(&self) -> Vec<BrickSummary> {
+        let discovered = self.discover_bricks();
+        let loaded_ids = self.inner.host.loaded_bricks();
+        let loaded_dirs = self
+            .inner
+            .loaded_dirs
+            .read()
+            .expect("loaded_dirs lock poisoned")
+            .clone();
+        let overrides = self.inner.host.slot_overrides();
+
+        let mut summaries = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        for item in discovered {
+            if let Some(manifest) = &item.manifest {
+                let id = manifest.brick.id.clone();
+                let loaded = loaded_ids.contains(&id);
+                let default_slot = manifest.ui.as_ref().map(|u| u.slot);
+                let slot_override = overrides.get(&id).copied();
+                let active_slot = if loaded {
+                    self.inner.host.brick_slot(&id)
+                } else {
+                    slot_override.or(default_slot)
+                };
+                let is_theme = is_theme_package(manifest, &item.path);
+
+                seen_ids.insert(id.clone());
+                summaries.push(BrickSummary {
+                    id,
+                    name: manifest
+                        .brick
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| item.dir_name.clone()),
+                    version: manifest.brick.version.clone(),
+                    tier: manifest.brick.tier,
+                    enabled: item.enabled,
+                    loaded,
+                    default_slot,
+                    active_slot,
+                    slot_override,
+                    path: Some(item.path.to_string_lossy().into_owned()),
+                    is_theme,
+                    error: item.error,
+                });
+            } else {
+                summaries.push(BrickSummary {
+                    id: item.dir_name.clone(),
+                    name: item.dir_name,
+                    version: "0.0.0".to_string(),
+                    tier: BrickTier::Ui,
+                    enabled: false,
+                    loaded: false,
+                    default_slot: None,
+                    active_slot: None,
+                    slot_override: None,
+                    path: Some(item.path.to_string_lossy().into_owned()),
+                    is_theme: false,
+                    error: item.error,
+                });
+            }
+        }
+
+        for id in loaded_ids {
+            if seen_ids.contains(&id) {
+                continue;
+            }
+            if let Some(manifest) = self.inner.host.brick_manifest(&id) {
+                let dir_path = loaded_dirs.get(&id);
+                let default_slot = manifest.ui.as_ref().map(|u| u.slot);
+                let slot_override = overrides.get(&id).copied();
+                let active_slot = self.inner.host.brick_slot(&id);
+                let is_theme = dir_path
+                    .map(|p| is_theme_package(&manifest, p))
+                    .unwrap_or(false);
+                summaries.push(BrickSummary {
+                    id: id.clone(),
+                    name: manifest.brick.name.clone().unwrap_or(id),
+                    version: manifest.brick.version.clone(),
+                    tier: manifest.brick.tier,
+                    enabled: manifest.brick.enabled,
+                    loaded: true,
+                    default_slot,
+                    active_slot,
+                    slot_override,
+                    path: dir_path.map(|p| p.to_string_lossy().into_owned()),
+                    is_theme,
+                    error: None,
+                });
+            }
+        }
+
+        summaries
+    }
+
+    /// Explicitly loads a discovered Brick by ID or directory name, returning its updated summary.
+    pub fn load_brick(&self, brick_id_or_name: &str) -> Result<BrickSummary, String> {
+        let target = brick_id_or_name.trim();
+        if target.is_empty() {
+            return Err("brick identifier must not be empty".to_string());
+        }
+
+        let catalog = self.discover_bricks();
+        let entry = catalog
+            .into_iter()
+            .find(|item| {
+                item.error.is_none()
+                    && (item.id.as_deref() == Some(target) || item.dir_name == target)
+            })
+            .ok_or_else(|| format!("brick '{target}' not found or invalid in discovery catalog"))?;
+
+        if !entry.enabled {
+            return Err(format!("brick '{target}' is disabled in brick.toml"));
+        }
+
+        let loaded_id = self.load_brick_from_path(&entry.path)?;
+        self.find_brick_summary(&loaded_id)
+            .ok_or_else(|| format!("brick '{loaded_id}' loaded but missing summary"))
+    }
+
+    /// Unloads an active Brick by ID and cleans up theme state if it was the active Theme Brick.
+    pub fn unload_brick(&self, brick_id: &str) -> Result<(), String> {
+        self.inner
+            .host
+            .unload_brick(brick_id)
+            .map_err(|err| err.to_string())?;
+
+        self.inner
+            .loaded_dirs
+            .write()
+            .expect("loaded_dirs lock poisoned")
+            .remove(brick_id);
+        self.inner
+            .load_report
+            .write()
+            .expect("load_report lock poisoned")
+            .loaded
+            .retain(|id| id != brick_id);
+
+        let cleared_theme = {
+            let mut active = self
+                .inner
+                .active_theme_brick
+                .write()
+                .expect("active_theme_brick lock poisoned");
+            if active.as_deref() == Some(brick_id) {
+                *active = None;
+                true
+            } else {
+                false
+            }
+        };
+
+        if cleared_theme {
+            let _ = self.inner.host.bus().publish(
+                "core",
+                "brick:theme_changed",
+                json!({ "brick_id": serde_json::Value::Null }),
+            );
+            self.persist_user_config();
+        }
+
+        Ok(())
+    }
+
+    /// Sets or clears (`slot = None`) a user `UiSlot` override for `brick_id`, returning its summary.
+    pub fn set_brick_slot(
+        &self,
+        brick_id: &str,
+        slot: Option<UiSlot>,
+    ) -> Result<BrickSummary, String> {
+        if self.find_brick_summary(brick_id).is_none() {
+            return Err(format!("brick '{brick_id}' not found"));
+        }
+
+        match slot {
+            Some(target_slot) => self
+                .inner
+                .host
+                .set_brick_slot(brick_id, target_slot)
+                .map_err(|err| err.to_string())?,
+            None => self
+                .inner
+                .host
+                .clear_brick_slot(brick_id)
+                .map_err(|err| err.to_string())?,
+        }
+
+        self.persist_user_config();
+        self.find_brick_summary(brick_id)
+            .ok_or_else(|| format!("brick '{brick_id}' not found"))
+    }
+
     /// Explicitly loads a single Brick package directory into the host, returning its Brick ID.
     pub fn load_brick_from_path(&self, brick_dir: impl AsRef<Path>) -> Result<String, String> {
-        let brick_id = BrickLoader::load_from_dir(&self.inner.host, brick_dir.as_ref())
-            .map_err(|err| err.to_string())?;
+        let brick_dir = brick_dir.as_ref();
+        let manifest_path = brick_dir.join("brick.toml");
+        let manifest_raw = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read '{}': {err}", manifest_path.display()))?;
+        let manifest = BrickManifest::from_toml(&manifest_raw).map_err(|err| err.to_string())?;
+        if !manifest.brick.enabled {
+            return Err(format!("brick '{}' is disabled", manifest.brick.id));
+        }
+        let is_theme = is_theme_package(&manifest, brick_dir);
+
+        if is_theme {
+            let previous_theme = self
+                .inner
+                .active_theme_brick
+                .read()
+                .expect("active_theme_brick lock poisoned")
+                .clone();
+            if let Some(prev_id) = previous_theme {
+                if prev_id != manifest.brick.id {
+                    self.unload_brick(&prev_id)?;
+                }
+            }
+        }
+
+        let brick_id =
+            BrickLoader::load_from_dir(&self.inner.host, brick_dir).map_err(|err| err.to_string())?;
+
+        self.inner
+            .loaded_dirs
+            .write()
+            .expect("loaded_dirs lock poisoned")
+            .insert(brick_id.clone(), brick_dir.to_path_buf());
         self.inner
             .load_report
             .write()
             .expect("load_report lock poisoned")
             .loaded
             .push(brick_id.clone());
+
+        if is_theme {
+            *self
+                .inner
+                .active_theme_brick
+                .write()
+                .expect("active_theme_brick lock poisoned") = Some(brick_id.clone());
+            let _ = self.inner.host.bus().publish(
+                "core",
+                "brick:theme_changed",
+                json!({ "brick_id": brick_id }),
+            );
+            self.persist_user_config();
+        }
+
         Ok(brick_id)
+    }
+
+    fn find_brick_summary(&self, brick_id: &str) -> Option<BrickSummary> {
+        self.list_bricks()
+            .into_iter()
+            .find(|b| b.id == brick_id)
+    }
+
+    fn persist_user_config(&self) {
+        let Some(path) = self
+            .inner
+            .config_path
+            .read()
+            .expect("config_path lock poisoned")
+            .clone()
+        else {
+            return;
+        };
+
+        let mut cfg = BrickUserConfig {
+            active_theme: self
+                .inner
+                .active_theme_brick
+                .read()
+                .expect("active_theme_brick lock poisoned")
+                .clone(),
+            slot_overrides: Default::default(),
+        };
+        cfg.sync_from_host(&self.inner.host);
+        let _ = cfg.save_to_path(&path);
     }
 
     /// Returns the [`LoadReport`] tracking Bricks loaded into this state.
@@ -302,8 +643,18 @@ impl AppState {
             .map_err(|err| err.to_string())
     }
 
-    /// Routes an HTMX HTTP-style request (`GET /slots/...`, `GET /buffers/active`, `POST /commands/...`, `GET /events`) to HTML fragments or JSON.
+    /// Routes an HTMX HTTP-style request without payload parameters.
     pub fn handle_htmx_request(&self, method: &str, path: &str) -> Result<String, String> {
+        self.handle_htmx_request_with_params(method, path, None)
+    }
+
+    /// Routes an HTMX HTTP-style request with optional form/JSON parameters to HTML fragments or JSON.
+    pub fn handle_htmx_request_with_params(
+        &self,
+        method: &str,
+        path: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<String, String> {
         let method = method.trim().to_ascii_uppercase();
         let clean_path = path.split('?').next().unwrap_or(path).trim();
 
@@ -319,11 +670,31 @@ impl AppState {
                 let snap = self.active_buffer()?;
                 return serde_json::to_string(&snap).map_err(|err| err.to_string());
             }
+            if clean_path == "/bricks" {
+                return Ok(self.render_brick_manager_fragment());
+            }
         }
 
         if method == "POST" {
+            let payload = params.unwrap_or_else(|| json!({}));
+            if clean_path == "/bricks/load" {
+                let id = extract_brick_id(&payload)?;
+                let _ = self.load_brick(id)?;
+                return Ok(self.render_brick_manager_fragment());
+            }
+            if clean_path == "/bricks/unload" {
+                let id = extract_brick_id(&payload)?;
+                self.unload_brick(id)?;
+                return Ok(self.render_brick_manager_fragment());
+            }
+            if clean_path == "/bricks/slot" {
+                let id = extract_brick_id(&payload)?;
+                let slot = extract_optional_slot(&payload)?;
+                let _ = self.set_brick_slot(id, slot)?;
+                return Ok(self.render_brick_manager_fragment());
+            }
             if let Some(command) = clean_path.strip_prefix("/commands/") {
-                let _ = self.dispatch_command(command, json!({}))?;
+                let _ = self.dispatch_command(command, payload)?;
                 return self.render_slot(UiSlot::LeftSidebar);
             }
         }
@@ -357,6 +728,89 @@ impl AppState {
             items.push_str("<li>No events yet</li>");
         }
         format!(r#"<ul id="event-feed-list" class="event-list">{items}</ul>"#)
+    }
+
+    fn render_brick_manager_fragment(&self) -> String {
+        let bricks = self.list_bricks();
+        if bricks.is_empty() {
+            return r#"<div id="brick-manager-list" class="brick-manager-list"><p style="margin:0;color:var(--muted);font-size:0.76rem;">No Bricks discovered.</p></div>"#.to_string();
+        }
+
+        let mut rows = String::new();
+        for brick in bricks {
+            let id_esc = escape_html(&brick.id);
+            let name_esc = escape_html(&brick.name);
+            let tier_label = match brick.tier {
+                BrickTier::Ui => "tier:ui",
+                BrickTier::Wasm => "tier:wasm",
+                BrickTier::Sidecar => "tier:sidecar",
+            };
+            let action_path = if brick.loaded {
+                "/bricks/unload"
+            } else {
+                "/bricks/load"
+            };
+            let action_label = if brick.loaded { "Unload" } else { "Load" };
+            let vals = serde_json::to_string(&json!({ "brick_id": brick.id }))
+                .unwrap_or_else(|_| "{}".to_string());
+            let vals_esc = escape_html(&vals);
+            let slot_label = brick
+                .active_slot
+                .map(|s| format!("{s:?}"))
+                .unwrap_or_else(|| "Headless".to_string());
+            rows.push_str(&format!(
+                "<div class=\"brick-manager-row\">\
+                    <div><strong>{name_esc}</strong> <span class=\"brick-id\">{id_esc}</span> <span class=\"badge badge-clean\">{tier_label}</span> <span class=\"brick-id\">({slot_label})</span></div>\
+                    <button type=\"button\" class=\"btn-ghost\" hx-post=\"{action_path}\" hx-vals=\"{vals_esc}\" hx-target=\"#brick-manager-list\" hx-swap=\"outerHTML\">{action_label}</button>\
+                </div>"
+            ));
+        }
+
+        format!(r#"<div id="brick-manager-list" class="brick-manager-list">{rows}</div>"#)
+    }
+}
+
+fn is_theme_package(manifest: &BrickManifest, brick_dir: &Path) -> bool {
+    if manifest.brick.tier != BrickTier::Ui {
+        return false;
+    }
+    let entry_rel = manifest
+        .ui
+        .as_ref()
+        .and_then(|u| u.entry.as_deref())
+        .unwrap_or(DEFAULT_UI_ENTRY);
+    let Ok(entry_path) = confine_package_path(brick_dir, entry_rel) else {
+        return false;
+    };
+    let Ok(html) = fs::read_to_string(entry_path) else {
+        return false;
+    };
+    html.contains("brick-theme-vars") || html.contains("data-brick-theme")
+}
+
+fn extract_brick_id(payload: &serde_json::Value) -> Result<&str, String> {
+    payload
+        .get("brick_id")
+        .or_else(|| payload.get("brickId"))
+        .or_else(|| payload.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing non-empty 'brick_id'".to_string())
+}
+
+fn extract_optional_slot(payload: &serde_json::Value) -> Result<Option<UiSlot>, String> {
+    match payload.get("slot") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                Ok(None)
+            } else {
+                parse_slot_slug(trimmed).map(Some)
+            }
+        }
+        Some(other) => Err(format!("invalid 'slot' value: {other}")),
     }
 }
 

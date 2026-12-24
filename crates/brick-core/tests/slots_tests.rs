@@ -162,3 +162,86 @@ fn unmount_removes_entries_and_updates_active_brick() {
     assert!(slots.entries(UiSlot::BottomPanel).is_empty());
     assert_eq!(slots.active_brick(UiSlot::BottomPanel), None);
 }
+
+#[test]
+fn set_brick_slot_and_clear_brick_slot_move_entries_and_emit_events() {
+    let bus = Arc::new(EventCommandBus::new());
+    let events: Arc<Mutex<Vec<BrickEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_c = Arc::clone(&events);
+    bus.subscribe(
+        "slot-observer",
+        "*",
+        Arc::new(move |ev| {
+            events_c.lock().unwrap().push(ev.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+
+    let slots = SlotManager::with_bus(Arc::clone(&bus));
+    slots
+        .mount(
+            "@official/panel",
+            UiSlot::LeftSidebar,
+            10,
+            Some("Panel".into()),
+            Arc::new(|slot| Ok(Some(HtmlFragment::new(format!("<span>{slot:?}</span>"))))),
+        )
+        .unwrap();
+
+    assert_eq!(slots.brick_slot("@official/panel"), Some(UiSlot::LeftSidebar));
+    assert_eq!(
+        slots.effective_slot("@official/panel", UiSlot::LeftSidebar),
+        UiSlot::LeftSidebar
+    );
+
+    slots
+        .set_brick_slot("@official/panel", UiSlot::BottomPanel)
+        .unwrap();
+
+    assert_eq!(slots.brick_slot("@official/panel"), Some(UiSlot::BottomPanel));
+    assert_eq!(
+        slots.effective_slot("@official/panel", UiSlot::LeftSidebar),
+        UiSlot::BottomPanel
+    );
+    assert!(slots.entries(UiSlot::LeftSidebar).is_empty());
+    assert_eq!(slots.entries(UiSlot::BottomPanel).len(), 1);
+    assert!(slots
+        .render_slot(UiSlot::BottomPanel)
+        .unwrap()
+        .html()
+        .contains("BottomPanel"));
+
+    {
+        let evs = events.lock().unwrap();
+        let slot_changed = evs
+            .iter()
+            .find(|e| e.topic == "brick:slot_changed")
+            .expect("expected brick:slot_changed");
+        assert_eq!(slot_changed.payload["brick_id"], "@official/panel");
+        assert_eq!(slot_changed.payload["previous_slot"], "LeftSidebar");
+        assert_eq!(slot_changed.payload["new_slot"], "BottomPanel");
+
+        let refreshed_slots: Vec<String> = evs
+            .iter()
+            .filter(|e| e.topic == "ui:slot_refresh")
+            .map(|e| e.payload["slot"].as_str().unwrap().to_string())
+            .collect();
+        assert!(refreshed_slots.contains(&"LeftSidebar".to_string()));
+        assert!(refreshed_slots.contains(&"BottomPanel".to_string()));
+    }
+
+    events.lock().unwrap().clear();
+    slots.clear_brick_slot("@official/panel").unwrap();
+
+    assert_eq!(slots.brick_slot("@official/panel"), Some(UiSlot::LeftSidebar));
+    assert!(slots.entries(UiSlot::BottomPanel).is_empty());
+    assert_eq!(slots.entries(UiSlot::LeftSidebar).len(), 1);
+    let evs = events.lock().unwrap();
+    let reverted = evs
+        .iter()
+        .find(|e| e.topic == "brick:slot_changed")
+        .expect("expected brick:slot_changed on clear");
+    assert_eq!(reverted.payload["previous_slot"], "BottomPanel");
+    assert_eq!(reverted.payload["new_slot"], "LeftSidebar");
+}

@@ -1,8 +1,9 @@
 mod commands;
 pub mod state;
-pub mod word_counter;
 
-pub use state::{AppState, EventSink};
+pub use state::{AppState, BrickSummary, EventSink};
+use brick_core::loader::{BrickUserConfig, DiscoveryConfig};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Builder, Emitter, Runtime};
 
@@ -33,6 +34,10 @@ pub fn configure_builder<R: Runtime>(builder: Builder<R>, state: AppState) -> Bu
             commands::dispatch_command,
             commands::htmx_request,
             commands::get_recent_events,
+            commands::list_bricks,
+            commands::load_brick,
+            commands::unload_brick,
+            commands::set_brick_slot,
         ])
 }
 
@@ -41,9 +46,26 @@ pub fn build_app(state: AppState) -> Builder<tauri::Wry> {
     configure_builder(Builder::default(), state)
 }
 
-/// Launches the BrickIDE Tauri desktop shell.
+fn detect_workspace_root() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    if cwd.join("bricks").is_dir() {
+        return Some(cwd);
+    }
+    cwd.parent()
+        .filter(|parent| parent.join("bricks").is_dir())
+        .map(PathBuf::from)
+}
+
+/// Launches the BrickIDE Tauri desktop shell with pure core startup (zero Bricks auto-loaded).
 pub fn run() {
-    build_app(AppState::new())
+    let workspace_root = detect_workspace_root();
+    let discovery = DiscoveryConfig {
+        workspace_root: workspace_root.clone(),
+        user_plugins_dir: None,
+        allow_workspace_override: true,
+    };
+    let state = AppState::with_discovery(workspace_root, discovery, BrickUserConfig::default_path());
+    build_app(state)
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

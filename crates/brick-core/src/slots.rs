@@ -32,6 +32,8 @@ struct SlotState {
 /// Manages UI layout slots where Bricks mount and render HTMX + Alpine.js fragments.
 pub struct SlotManager {
     slots: RwLock<HashMap<UiSlot, SlotState>>,
+    overrides: RwLock<HashMap<String, UiSlot>>,
+    default_slots: RwLock<HashMap<String, UiSlot>>,
     bus: Option<Arc<EventCommandBus>>,
 }
 
@@ -46,6 +48,8 @@ impl SlotManager {
     pub fn new() -> Self {
         Self {
             slots: RwLock::new(HashMap::new()),
+            overrides: RwLock::new(HashMap::new()),
+            default_slots: RwLock::new(HashMap::new()),
             bus: None,
         }
     }
@@ -54,6 +58,8 @@ impl SlotManager {
     pub fn with_bus(bus: Arc<EventCommandBus>) -> Self {
         Self {
             slots: RwLock::new(HashMap::new()),
+            overrides: RwLock::new(HashMap::new()),
+            default_slots: RwLock::new(HashMap::new()),
             bus: Some(bus),
         }
     }
@@ -67,36 +73,188 @@ impl SlotManager {
         title: Option<String>,
         renderer: SlotRenderer,
     ) -> Result<(), BrickError> {
+        {
+            let mut slots = self.slots.write().expect("slots lock poisoned");
+            let state = slots.entry(slot).or_default();
+
+            if state.entries.iter().any(|e| e.info.brick_id == brick_id) {
+                return Err(BrickError::AlreadyExists(format!(
+                    "brick '{brick_id}' is already mounted in slot {slot:?}"
+                )));
+            }
+
+            state.entries.push(SlotEntry {
+                info: SlotInfo {
+                    brick_id: brick_id.to_string(),
+                    slot,
+                    priority,
+                    title,
+                },
+                renderer,
+            });
+
+            sort_slot_entries(&mut state.entries);
+
+            if state.active_brick_id.is_none() {
+                state.active_brick_id = Some(brick_id.to_string());
+            }
+        }
+
+        self.default_slots
+            .write()
+            .expect("default_slots lock poisoned")
+            .entry(brick_id.to_string())
+            .or_insert(slot);
+
+        Ok(())
+    }
+
+    /// Records the manifest default slot for `brick_id`.
+    pub(crate) fn set_default_slot(&self, brick_id: &str, default_slot: UiSlot) {
+        self.default_slots
+            .write()
+            .expect("default_slots lock poisoned")
+            .insert(brick_id.to_string(), default_slot);
+    }
+
+    /// Returns the manifest default slot recorded for `brick_id`, if any.
+    pub fn default_slot(&self, brick_id: &str) -> Option<UiSlot> {
+        self.default_slots
+            .read()
+            .expect("default_slots lock poisoned")
+            .get(brick_id)
+            .copied()
+    }
+
+    /// Resolves the effective slot for `brick_id`, preferring any user override over `default_slot`.
+    pub fn effective_slot(&self, brick_id: &str, default_slot: UiSlot) -> UiSlot {
+        self.overrides
+            .read()
+            .expect("overrides lock poisoned")
+            .get(brick_id)
+            .copied()
+            .unwrap_or(default_slot)
+    }
+
+    /// Returns the active user slot override for `brick_id`, if configured.
+    pub fn slot_override(&self, brick_id: &str) -> Option<UiSlot> {
+        self.overrides
+            .read()
+            .expect("overrides lock poisoned")
+            .get(brick_id)
+            .copied()
+    }
+
+    /// Returns a snapshot of all user slot overrides keyed by Brick ID.
+    pub fn slot_overrides(&self) -> HashMap<String, UiSlot> {
+        self.overrides
+            .read()
+            .expect("overrides lock poisoned")
+            .clone()
+    }
+
+    /// Returns the `UiSlot` where `brick_id` is currently mounted, if any.
+    pub fn brick_slot(&self, brick_id: &str) -> Option<UiSlot> {
+        let slots = self.slots.read().expect("slots lock poisoned");
+        slots.iter().find_map(|(slot, state)| {
+            state
+                .entries
+                .iter()
+                .any(|e| e.info.brick_id == brick_id)
+                .then_some(*slot)
+        })
+    }
+
+    /// Overrides the target slot for `brick_id`, moving a mounted Brick immediately and emitting events.
+    pub fn set_brick_slot(&self, brick_id: &str, new_slot: UiSlot) -> Result<(), BrickError> {
+        self.overrides
+            .write()
+            .expect("overrides lock poisoned")
+            .insert(brick_id.to_string(), new_slot);
+
+        if let Some(previous_slot) = self.move_mounted_entry(brick_id, new_slot) {
+            self.emit_slot_changed(brick_id, previous_slot, new_slot)?;
+        }
+        Ok(())
+    }
+
+    /// Clears any user slot override for `brick_id`, returning a mounted Brick to its default slot.
+    pub fn clear_brick_slot(&self, brick_id: &str) -> Result<(), BrickError> {
+        self.overrides
+            .write()
+            .expect("overrides lock poisoned")
+            .remove(brick_id);
+
+        if let Some(default_slot) = self.default_slot(brick_id) {
+            if let Some(previous_slot) = self.move_mounted_entry(brick_id, default_slot) {
+                self.emit_slot_changed(brick_id, previous_slot, default_slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn move_mounted_entry(&self, brick_id: &str, new_slot: UiSlot) -> Option<UiSlot> {
         let mut slots = self.slots.write().expect("slots lock poisoned");
-        let state = slots.entry(slot).or_default();
+        let previous_slot = slots.iter().find_map(|(slot, state)| {
+            state
+                .entries
+                .iter()
+                .any(|e| e.info.brick_id == brick_id)
+                .then_some(*slot)
+        })?;
 
-        if state.entries.iter().any(|e| e.info.brick_id == brick_id) {
-            return Err(BrickError::AlreadyExists(format!(
-                "brick '{brick_id}' is already mounted in slot {slot:?}"
-            )));
+        if previous_slot == new_slot {
+            return None;
         }
 
-        state.entries.push(SlotEntry {
-            info: SlotInfo {
-                brick_id: brick_id.to_string(),
-                slot,
-                priority,
-                title,
-            },
-            renderer,
-        });
-
-        state.entries.sort_by(|a, b| {
-            a.info
-                .priority
-                .cmp(&b.info.priority)
-                .then_with(|| a.info.brick_id.cmp(&b.info.brick_id))
-        });
-
-        if state.active_brick_id.is_none() {
-            state.active_brick_id = Some(brick_id.to_string());
+        let mut moved_entry = None;
+        if let Some(prev_state) = slots.get_mut(&previous_slot) {
+            if let Some(idx) = prev_state
+                .entries
+                .iter()
+                .position(|e| e.info.brick_id == brick_id)
+            {
+                moved_entry = Some(prev_state.entries.remove(idx));
+            }
+            if prev_state.active_brick_id.as_deref() == Some(brick_id) {
+                prev_state.active_brick_id =
+                    prev_state.entries.first().map(|e| e.info.brick_id.clone());
+            }
         }
 
+        if let Some(mut entry) = moved_entry {
+            entry.info.slot = new_slot;
+            let next_state = slots.entry(new_slot).or_default();
+            next_state.entries.push(entry);
+            sort_slot_entries(&mut next_state.entries);
+            if next_state.active_brick_id.is_none() {
+                next_state.active_brick_id = Some(brick_id.to_string());
+            }
+            return Some(previous_slot);
+        }
+
+        None
+    }
+
+    fn emit_slot_changed(
+        &self,
+        brick_id: &str,
+        previous_slot: UiSlot,
+        new_slot: UiSlot,
+    ) -> Result<(), BrickError> {
+        if let Some(bus) = &self.bus {
+            bus.publish(
+                "core",
+                "brick:slot_changed",
+                json!({
+                    "brick_id": brick_id,
+                    "previous_slot": previous_slot,
+                    "new_slot": new_slot,
+                }),
+            )?;
+        }
+        self.request_refresh(previous_slot, Some(brick_id))?;
+        self.request_refresh(new_slot, Some(brick_id))?;
         Ok(())
     }
 
@@ -269,6 +427,15 @@ pub fn sanitize_brick_id(brick_id: &str) -> String {
     } else {
         out
     }
+}
+
+fn sort_slot_entries(entries: &mut [SlotEntry]) {
+    entries.sort_by(|a, b| {
+        a.info
+            .priority
+            .cmp(&b.info.priority)
+            .then_with(|| a.info.brick_id.cmp(&b.info.brick_id))
+    });
 }
 
 fn wrap_brick_fragment(brick_id: &str, html: &str) -> HtmlFragment {

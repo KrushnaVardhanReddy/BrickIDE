@@ -1,3 +1,5 @@
+use brick_core::loader::DiscoveryConfig;
+use brick_ide_lib::state::BrickSummary;
 use brick_ide_lib::{configure_builder, AppState};
 use brick_sdk::{BufferId, BufferSnapshot, TextEdit, UiSlot};
 use serde_json::json;
@@ -98,7 +100,7 @@ fn app_state_boots_pure_with_initial_buffer_and_no_loaded_bricks() {
 }
 
 #[test]
-fn app_state_with_workspace_loads_bricks_dynamically_without_hardcoding() {
+fn app_state_with_workspace_discovers_bricks_without_auto_loading() {
     let ws = TempWorkspace::new("custom-bricks");
     write_ui_brick(
         &ws.path,
@@ -109,15 +111,23 @@ fn app_state_with_workspace_loads_bricks_dynamically_without_hardcoding() {
     );
 
     let state = AppState::with_workspace(&ws.path);
-    let loaded = state.host().loaded_bricks();
     assert!(
-        loaded.iter().any(|id| id == "@test/hello-brick"),
-        "expected @test/hello-brick to be loaded, got {loaded:?}"
+        state.host().loaded_bricks().is_empty(),
+        "expected pure startup with 0 auto-loaded bricks, got {:?}",
+        state.host().loaded_bricks()
     );
-    assert!(
-        !loaded.iter().any(|id| id == "@official/word-counter"),
-        "did not expect hardcoded @official/word-counter in isolated workspace: {loaded:?}"
-    );
+
+    let catalog = state.list_bricks();
+    let entry = catalog
+        .iter()
+        .find(|b| b.id == "@test/hello-brick")
+        .expect("expected @test/hello-brick in discovered catalog");
+    assert!(!entry.loaded);
+    assert_eq!(entry.default_slot, Some(UiSlot::LeftSidebar));
+
+    let loaded_summary = state.load_brick("@test/hello-brick").unwrap();
+    assert!(loaded_summary.loaded);
+    assert_eq!(loaded_summary.active_slot, Some(UiSlot::LeftSidebar));
 
     let html = state.render_slot(UiSlot::LeftSidebar).unwrap();
     assert!(html.contains("id=\"brick-test-hello-brick\""));
@@ -451,7 +461,325 @@ fn ui_index_html_uses_htmx_and_alpine_without_node_pipeline() {
     assert!(html.contains("hx-get="));
     assert!(html.contains("hx-target="));
     assert!(html.contains("x-data="));
-    assert!(html.contains("slot-left-sidebar"));
-    assert!(html.contains("slot-right-sidebar"));
+    assert!(html.contains("slot-left-sidebar-host"));
+    assert!(html.contains("slot-right-sidebar-host"));
+    assert!(html.contains("slot-bottom-panel-host"));
+    assert!(html.contains("slot-status-bar-host"));
+    assert!(html.contains("slot-main-editor-host"));
+    assert!(html.contains("slot-command-palette-host"));
+    assert!(html.contains("slot-modal-host"));
+    assert!(html.contains("/slots/main-editor"));
+    assert!(html.contains("/slots/command-palette"));
+    assert!(html.contains("/slots/modal"));
+    assert!(!html.contains("brick-manager-htmx-sync"));
     assert!(html.contains("/buffers/active"));
+    assert!(html.contains("list_bricks") || html.contains("/bricks"));
+}
+
+#[test]
+fn app_state_discover_bricks_resolves_user_plugins_dir_without_workspace() {
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    let ws = TempWorkspace::new("env-user-plugins");
+    let plugins_dir = ws.path.join("user-plugins");
+    let brick_dir = plugins_dir.join("user-hello");
+    fs::create_dir_all(brick_dir.join("ui")).unwrap();
+    fs::write(
+        brick_dir.join("brick.toml"),
+        r#"
+[brick]
+id = "@user/hello-plugin"
+name = "User Hello"
+version = "0.1.0"
+tier = "ui"
+
+[ui]
+slot = "MainEditor"
+title = "User Hello"
+
+[permissions]
+capabilities = ["ui:slot"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        brick_dir.join("ui/index.html"),
+        r#"<div class="brick-panel">User Plugin</div>"#,
+    )
+    .unwrap();
+
+    let _guard = EnvRestore {
+        key: "BRICK_PLUGINS_DIR",
+        prev: std::env::var("BRICK_PLUGINS_DIR").ok(),
+    };
+    std::env::set_var("BRICK_PLUGINS_DIR", &plugins_dir);
+
+    let state = AppState::with_discovery(None, DiscoveryConfig::default(), None);
+    assert!(state.host().loaded_bricks().is_empty());
+
+    let discovered = state.discover_bricks();
+    assert!(
+        discovered
+            .iter()
+            .any(|b| b.id.as_deref() == Some("@user/hello-plugin")),
+        "expected @user/hello-plugin to be discovered via BRICK_PLUGINS_DIR when workspace_root is None, got {discovered:?}"
+    );
+}
+
+#[test]
+fn tauri_brick_manager_ipc_and_theme_swapping_work_end_to_end() {
+    let ws = TempWorkspace::new("brick-manager-ipc");
+    write_ui_brick(
+        &ws.path,
+        "alpha-panel",
+        "@test/alpha-panel",
+        "LeftSidebar",
+        r#"<div class="brick-panel">Alpha Panel</div>"#,
+    );
+    write_ui_brick(
+        &ws.path,
+        "theme-a",
+        "@test/theme-a",
+        "StatusBar",
+        r#"<div data-brick-theme="theme-a"><style id="brick-theme-vars">:root { --bg: #111111; --accent: #ff0000; }</style>Theme A</div>"#,
+    );
+    write_ui_brick(
+        &ws.path,
+        "theme-b",
+        "@test/theme-b",
+        "StatusBar",
+        r#"<div data-brick-theme="theme-b"><style id="brick-theme-vars">:root { --bg: #222222; --accent: #00ff00; }</style>Theme B</div>"#,
+    );
+
+    let state = AppState::with_workspace(&ws.path);
+    let app = configure_builder(tauri::test::mock_builder(), state)
+        .build(tauri::generate_context!())
+        .expect("failed to build mock tauri app");
+    let webview = match app.get_webview_window("main") {
+        Some(existing) => existing,
+        None => {
+            let data_dir = std::env::temp_dir().join(format!(
+                "brickide-mock-bm-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&data_dir);
+            tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .data_directory(data_dir)
+                .build()
+                .expect("failed to build mock webview window")
+        }
+    };
+
+    // Pure startup: discovered bricks are listed with loaded=false
+    let bricks: Vec<BrickSummary> = ipc_call(&webview, "list_bricks", json!({}));
+    assert!(bricks.iter().any(|b| b.id == "@test/alpha-panel" && !b.loaded));
+    assert!(bricks.iter().any(|b| b.id == "@test/theme-a" && b.is_theme && !b.loaded));
+    assert!(bricks.iter().any(|b| b.id == "@test/theme-b" && b.is_theme && !b.loaded));
+
+    // Load alpha-panel via IPC and move it to BottomPanel via set_brick_slot IPC
+    let loaded_alpha: BrickSummary =
+        ipc_call(&webview, "load_brick", json!({ "brickId": "@test/alpha-panel" }));
+    assert!(loaded_alpha.loaded);
+    assert_eq!(loaded_alpha.active_slot, Some(UiSlot::LeftSidebar));
+
+    let moved_alpha: BrickSummary = ipc_call(
+        &webview,
+        "set_brick_slot",
+        json!({ "brickId": "@test/alpha-panel", "slot": "BottomPanel" }),
+    );
+    assert_eq!(moved_alpha.active_slot, Some(UiSlot::BottomPanel));
+    assert_eq!(moved_alpha.slot_override, Some(UiSlot::BottomPanel));
+
+    let bottom_html: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({ "method": "GET", "path": "/slots/bottom-panel" }),
+    );
+    assert!(bottom_html.contains("Alpha Panel"));
+
+    // Reset back to default slot (slot: null)
+    let reset_alpha: BrickSummary = ipc_call(
+        &webview,
+        "set_brick_slot",
+        json!({ "brickId": "@test/alpha-panel", "slot": null }),
+    );
+    assert_eq!(reset_alpha.active_slot, Some(UiSlot::LeftSidebar));
+    assert_eq!(reset_alpha.slot_override, None);
+
+    // Theme swapping: loading theme-b automatically unloads theme-a (single active theme)
+    let _: BrickSummary = ipc_call(&webview, "load_brick", json!({ "brickId": "@test/theme-a" }));
+    let status_a: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({ "method": "GET", "path": "/slots/status-bar" }),
+    );
+    assert!(status_a.contains("--bg: #111111"));
+
+    let _: BrickSummary = ipc_call(&webview, "load_brick", json!({ "brickId": "@test/theme-b" }));
+    let status_b: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({ "method": "GET", "path": "/slots/status-bar" }),
+    );
+    assert!(!status_b.contains("--bg: #111111"));
+    assert!(status_b.contains("--bg: #222222"));
+
+    let bricks_after_swap: Vec<BrickSummary> = ipc_call(&webview, "list_bricks", json!({}));
+    assert!(!bricks_after_swap.iter().find(|b| b.id == "@test/theme-a").unwrap().loaded);
+    assert!(bricks_after_swap.iter().find(|b| b.id == "@test/theme-b").unwrap().loaded);
+
+    // Unloading theme-b removes #brick-theme-vars so :root reverts cleanly
+    let _: serde_json::Value =
+        ipc_call(&webview, "unload_brick", json!({ "brickId": "@test/theme-b" }));
+    let status_reverted: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({ "method": "GET", "path": "/slots/status-bar" }),
+    );
+    assert!(!status_reverted.contains("brick-theme-vars"));
+
+    // Unload alpha-panel and verify HTMX /bricks route works
+    let _: serde_json::Value =
+        ipc_call(&webview, "unload_brick", json!({ "brickId": "@test/alpha-panel" }));
+    let bricks_html: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({ "method": "GET", "path": "/bricks" }),
+    );
+    assert!(bricks_html.contains("brick-manager-list"));
+}
+
+#[test]
+fn tauri_repo_bricks_and_theme_nord_load_move_and_execute_via_ipc() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    let state = AppState::with_workspace(&repo_root);
+    assert!(state.host().loaded_bricks().is_empty());
+
+    let app = configure_builder(tauri::test::mock_builder(), state)
+        .build(tauri::generate_context!())
+        .expect("failed to build mock tauri app");
+    let webview = match app.get_webview_window("main") {
+        Some(existing) => existing,
+        None => {
+            let data_dir = std::env::temp_dir().join(format!(
+                "brickide-mock-repo-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&data_dir);
+            tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .data_directory(data_dir)
+                .build()
+                .expect("failed to build mock webview window")
+        }
+    };
+
+    let bricks: Vec<BrickSummary> = ipc_call(&webview, "list_bricks", json!({}));
+    assert!(bricks.iter().any(|b| b.id == "@official/theme-nord" && b.is_theme && !b.loaded));
+    assert!(bricks.iter().any(|b| b.id == "@official/file-explorer" && !b.loaded));
+    assert!(bricks.iter().any(|b| b.id == "@official/git-status-sidecar" && !b.loaded));
+
+    // Load @official/theme-nord via IPC and verify :root overrides in StatusBar
+    let nord: BrickSummary = ipc_call(
+        &webview,
+        "load_brick",
+        json!({ "brickId": "@official/theme-nord" }),
+    );
+    assert!(nord.loaded);
+    assert!(nord.is_theme);
+    let status_html: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({ "method": "GET", "path": "/slots/status-bar" }),
+    );
+    assert!(status_html.contains("brick-theme-vars"));
+    assert!(status_html.contains("--bg: #2e3440"));
+    assert!(status_html.contains("Theme: Nord"));
+
+    // Load Tier 2 @official/file-explorer, move to RightSidebar, and open Cargo.toml via htmx_request params
+    let _: BrickSummary = ipc_call(
+        &webview,
+        "load_brick",
+        json!({ "brickId": "@official/file-explorer" }),
+    );
+    let moved_fe: BrickSummary = ipc_call(
+        &webview,
+        "set_brick_slot",
+        json!({ "brickId": "@official/file-explorer", "slot": "RightSidebar" }),
+    );
+    assert_eq!(moved_fe.active_slot, Some(UiSlot::RightSidebar));
+
+    let right_html: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({ "method": "GET", "path": "/slots/right-sidebar" }),
+    );
+    assert!(right_html.contains("brick-official-file-explorer"));
+
+    let _: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({
+            "method": "POST",
+            "path": "/commands/file_explorer.open",
+            "params": { "path": "Cargo.toml" }
+        }),
+    );
+    let active_after_open: BufferSnapshot = ipc_call(&webview, "get_active_buffer", json!({}));
+    assert!(active_after_open.content.contains("[workspace]"));
+
+    // Load Tier 3 @official/git-status-sidecar, move to BottomPanel, then unload cleanly
+    let _: BrickSummary = ipc_call(
+        &webview,
+        "load_brick",
+        json!({ "brickId": "@official/git-status-sidecar" }),
+    );
+    let _: BrickSummary = ipc_call(
+        &webview,
+        "set_brick_slot",
+        json!({ "brickId": "@official/git-status-sidecar", "slot": "BottomPanel" }),
+    );
+    let bottom_html: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({ "method": "GET", "path": "/slots/bottom-panel" }),
+    );
+    assert!(bottom_html.contains("brick-official-git-status-sidecar"));
+
+    let _: serde_json::Value = ipc_call(
+        &webview,
+        "unload_brick",
+        json!({ "brickId": "@official/git-status-sidecar" }),
+    );
+    let _: serde_json::Value = ipc_call(
+        &webview,
+        "unload_brick",
+        json!({ "brickId": "@official/file-explorer" }),
+    );
+    let _: serde_json::Value = ipc_call(
+        &webview,
+        "unload_brick",
+        json!({ "brickId": "@official/theme-nord" }),
+    );
+
+    let status_after_unload: String = ipc_call(
+        &webview,
+        "htmx_request",
+        json!({ "method": "GET", "path": "/slots/status-bar" }),
+    );
+    assert!(!status_after_unload.contains("brick-theme-vars"));
 }

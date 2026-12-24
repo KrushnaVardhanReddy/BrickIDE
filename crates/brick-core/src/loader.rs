@@ -5,8 +5,9 @@ use brick_sdk::{
     BrickContext, BrickError, BrickExtension, BrickManifest, BrickTier, HtmlFragment, UiSlot,
     DEFAULT_WASM_ENTRY,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -73,6 +74,93 @@ pub struct InstalledBrickInfo {
     pub manifest: BrickManifest,
 }
 
+/// Catalog entry produced by [`BrickLoader::discover`] without activating the Brick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredBrick {
+    pub id: Option<String>,
+    pub dir_name: String,
+    pub path: PathBuf,
+    pub source: String,
+    pub manifest: Option<BrickManifest>,
+    pub enabled: bool,
+    pub error: Option<String>,
+}
+
+/// Persisted user preferences for active Theme Brick and user slot overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrickUserConfig {
+    #[serde(default)]
+    pub active_theme: Option<String>,
+    #[serde(default)]
+    pub slot_overrides: BTreeMap<String, UiSlot>,
+}
+
+impl BrickUserConfig {
+    /// Resolves `$BRICK_CONFIG_DIR/config.toml` or `$HOME/.brick/config.toml`.
+    pub fn default_path() -> Option<PathBuf> {
+        if let Ok(custom) = std::env::var("BRICK_CONFIG_DIR") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("config.toml"));
+            }
+        }
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".brick").join("config.toml"))
+    }
+
+    /// Loads user configuration from `path`, returning `Default` if the file does not exist.
+    pub fn load_from_path(path: &Path) -> Result<Self, BrickError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path).map_err(|err| {
+            BrickError::Internal(format!(
+                "failed to read user config '{}': {err}",
+                path.display()
+            ))
+        })?;
+        toml::from_str(&raw).map_err(|err| {
+            BrickError::InvalidManifest(format!(
+                "failed to parse user config '{}': {err}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Persists user configuration to `path`, creating parent directories if necessary.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), BrickError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                BrickError::Internal(format!(
+                    "failed to create config dir '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let body = toml::to_string_pretty(self).map_err(|err| {
+            BrickError::Internal(format!("failed to serialize user config: {err}"))
+        })?;
+        fs::write(path, body).map_err(|err| {
+            BrickError::Internal(format!(
+                "failed to write user config '{}': {err}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Applies stored slot overrides onto `host` before or after Bricks are loaded.
+    pub fn apply_to_host(&self, host: &BrickHost) -> Result<(), BrickError> {
+        for (brick_id, slot) in &self.slot_overrides {
+            host.set_brick_slot(brick_id, *slot)?;
+        }
+        Ok(())
+    }
+
+    /// Updates `slot_overrides` from the current override map on `host`.
+    pub fn sync_from_host(&mut self, host: &BrickHost) {
+        self.slot_overrides = host.slot_overrides().into_iter().collect();
+    }
+}
+
 /// Resolves `rel_path` and guarantees it canonically resides as a regular file inside `brick_dir`.
 pub fn confine_package_path(brick_dir: &Path, rel_path: &str) -> Result<PathBuf, BrickError> {
     validate_relative_subpath(rel_path, false).map_err(|err| {
@@ -113,7 +201,6 @@ pub fn confine_package_path(brick_dir: &Path, rel_path: &str) -> Result<PathBuf,
 pub struct UiOnlyBrickAdapter {
     manifest: BrickManifest,
     brick_dir: PathBuf,
-    slot: UiSlot,
     entry_rel: String,
 }
 
@@ -138,7 +225,6 @@ impl UiOnlyBrickAdapter {
         let entry_rel = ui.entry_or_default().to_string();
 
         let adapter = Self {
-            slot: ui.slot,
             manifest,
             brick_dir,
             entry_rel,
@@ -170,12 +256,9 @@ impl BrickExtension for UiOnlyBrickAdapter {
 
     fn render_slot(
         &self,
-        slot: UiSlot,
+        _slot: UiSlot,
         _ctx: &dyn BrickContext,
     ) -> Result<Option<HtmlFragment>, BrickError> {
-        if slot != self.slot {
-            return Ok(None);
-        }
         let html = self.read_entry_html()?;
         Ok(Some(HtmlFragment::new(html)))
     }
@@ -185,6 +268,109 @@ impl BrickExtension for UiOnlyBrickAdapter {
 pub struct BrickLoader;
 
 impl BrickLoader {
+    /// Scans configured plugin roots and returns the discovered Brick catalog without loading or spawning any Bricks.
+    pub fn discover(config: &DiscoveryConfig) -> Vec<DiscoveredBrick> {
+        let mut catalog = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut workspace_ids = HashSet::new();
+
+        if let Some(ws_root) = &config.workspace_root {
+            let ws_bricks_root = ws_root.join("bricks");
+            Self::discover_root(
+                &ws_bricks_root,
+                "workspace",
+                true,
+                config.allow_workspace_override,
+                &mut workspace_ids,
+                &mut seen_ids,
+                &mut catalog,
+            );
+        }
+
+        if let Some(user_root) = config.resolve_user_plugins_dir() {
+            Self::discover_root(
+                &user_root,
+                "user",
+                false,
+                config.allow_workspace_override,
+                &mut workspace_ids,
+                &mut seen_ids,
+                &mut catalog,
+            );
+        }
+
+        catalog
+    }
+
+    fn discover_root(
+        root: &Path,
+        source: &str,
+        is_workspace_root: bool,
+        allow_workspace_override: bool,
+        workspace_ids: &mut HashSet<String>,
+        seen_ids: &mut HashSet<String>,
+        out: &mut Vec<DiscoveredBrick>,
+    ) {
+        let Ok(dirs) = Self::discover_package_dirs(root) else {
+            return;
+        };
+
+        for dir in dirs {
+            let dir_name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+
+            let manifest = match read_package_manifest(&dir) {
+                Ok(manifest) => manifest,
+                Err(err) => {
+                    out.push(DiscoveredBrick {
+                        id: None,
+                        dir_name,
+                        path: dir,
+                        source: source.to_string(),
+                        manifest: None,
+                        enabled: false,
+                        error: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            let brick_id = manifest.brick.id.clone();
+            if !is_workspace_root && allow_workspace_override && workspace_ids.contains(&brick_id) {
+                continue;
+            }
+
+            let enabled = manifest.brick.enabled;
+            let error = if !seen_ids.insert(brick_id.clone()) {
+                Some(
+                    BrickError::AlreadyExists(format!(
+                        "brick '{brick_id}' is already discovered"
+                    ))
+                    .to_string(),
+                )
+            } else if let Err(err) = validate_package_assets(&manifest, &dir) {
+                Some(err.to_string())
+            } else {
+                if is_workspace_root {
+                    workspace_ids.insert(brick_id.clone());
+                }
+                None
+            };
+
+            out.push(DiscoveredBrick {
+                id: Some(brick_id),
+                dir_name,
+                path: dir,
+                source: source.to_string(),
+                manifest: Some(manifest),
+                enabled,
+                error,
+            });
+        }
+    }
+
     /// Scans `<workspace_root>/bricks` and user plugins directories in deterministic order.
     pub fn load_all(host: &Arc<BrickHost>, config: &DiscoveryConfig) -> LoadReport {
         let mut report = LoadReport::default();

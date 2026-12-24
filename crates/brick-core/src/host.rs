@@ -140,7 +140,8 @@ impl BrickContext for CoreBrickContext {
     fn request_slot_refresh(&self, slot: UiSlot) -> Result<(), BrickError> {
         self.require_capability(Capability::UiSlot)?;
         let host = self.upgrade_host()?;
-        host.slots.request_refresh(slot, Some(&self.brick_id))
+        let target_slot = host.slots.brick_slot(&self.brick_id).unwrap_or(slot);
+        host.slots.request_refresh(target_slot, Some(&self.brick_id))
     }
 
     fn workspace_root(&self) -> Option<PathBuf> {
@@ -364,13 +365,16 @@ impl BrickHost {
             return Err(err);
         }
 
+        let mut mounted_slot = None;
         if let Some(ui) = &manifest.ui {
+            self.slots.set_default_slot(&brick_id, ui.slot);
+            let effective_slot = self.slots.effective_slot(&brick_id, ui.slot);
             let host_weak = Arc::downgrade(self);
             let ext_weak = Arc::downgrade(&extension);
             let slot_brick_id = brick_id.clone();
             if let Err(err) = self.slots.mount(
                 &brick_id,
-                ui.slot,
+                effective_slot,
                 ui.priority,
                 ui.title.clone(),
                 Arc::new(move |slot| {
@@ -388,6 +392,7 @@ impl BrickHost {
                 }
                 return Err(err);
             }
+            mounted_slot = Some(effective_slot);
         }
 
         if let Err(err) = self.bus.publish(
@@ -405,6 +410,10 @@ impl BrickHost {
             return Err(err);
         }
 
+        if let Some(slot) = mounted_slot {
+            let _ = self.slots.request_refresh(slot, Some(&brick_id));
+        }
+
         Ok(())
     }
 
@@ -417,6 +426,7 @@ impl BrickHost {
                 .ok_or_else(|| BrickError::NotFound(format!("brick '{brick_id}' is not loaded")))?
         };
 
+        let prev_slot = self.slots.brick_slot(brick_id);
         let unload_result = loaded.extension.on_unload(&*loaded.context);
         self.slots.unmount_brick(brick_id);
         self.bus.remove_brick(brick_id);
@@ -429,7 +439,55 @@ impl BrickHost {
             }),
         )?;
 
+        if let Some(slot) = prev_slot {
+            let _ = self.slots.request_refresh(slot, Some(brick_id));
+        }
+
         unload_result
+    }
+
+    /// Assigns a user-controlled `UiSlot` override for `brick_id`, immediately moving it if loaded.
+    pub fn set_brick_slot(&self, brick_id: &str, slot: UiSlot) -> Result<(), BrickError> {
+        let loaded_info = {
+            let bricks = self.bricks.read().expect("bricks lock poisoned");
+            bricks.get(brick_id).map(|b| {
+                (
+                    b.manifest.ui.is_some(),
+                    b.context.has_capability(Capability::UiSlot),
+                )
+            })
+        };
+
+        if let Some((has_ui, has_cap)) = loaded_info {
+            if !has_cap {
+                return Err(BrickError::PermissionDenied {
+                    brick_id: brick_id.to_string(),
+                    capability: Capability::UiSlot,
+                });
+            }
+            if !has_ui {
+                return Err(BrickError::InvalidInput(format!(
+                    "brick '{brick_id}' does not declare a [ui] slot"
+                )));
+            }
+        }
+
+        self.slots.set_brick_slot(brick_id, slot)
+    }
+
+    /// Clears any user slot override for `brick_id`, reverting a loaded Brick to its manifest default slot.
+    pub fn clear_brick_slot(&self, brick_id: &str) -> Result<(), BrickError> {
+        self.slots.clear_brick_slot(brick_id)
+    }
+
+    /// Returns the `UiSlot` where `brick_id` is currently mounted, if loaded and mounted.
+    pub fn brick_slot(&self, brick_id: &str) -> Option<UiSlot> {
+        self.slots.brick_slot(brick_id)
+    }
+
+    /// Returns all active user slot overrides keyed by Brick ID.
+    pub fn slot_overrides(&self) -> HashMap<String, UiSlot> {
+        self.slots.slot_overrides()
     }
 
     /// Returns the IDs of all currently loaded Bricks, sorted deterministically.

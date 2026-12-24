@@ -1,5 +1,6 @@
 use brick_core::loader::{
-    confine_package_path, BrickInstaller, BrickLoader, DiscoveryConfig, UiOnlyBrickAdapter,
+    confine_package_path, BrickInstaller, BrickLoader, BrickUserConfig, DiscoveryConfig,
+    UiOnlyBrickAdapter,
 };
 use brick_core::BrickHost;
 use brick_sdk::{
@@ -629,4 +630,165 @@ fn repo_tier1_example_bricks_load_cleanly_from_workspace() {
     let left_html = host.slots().render_slot(UiSlot::LeftSidebar).unwrap();
     assert!(left_html.html().contains("brick-official-word-counter"));
     assert!(left_html.html().contains("x-data="));
+
+    let theme_dir = repo_root.join("bricks/theme-nord");
+    let theme_id = BrickLoader::load_from_dir(&host, &theme_dir).unwrap();
+    assert_eq!(theme_id, "@official/theme-nord");
+
+    let status_html = host.slots().render_slot(UiSlot::StatusBar).unwrap();
+    assert!(status_html.html().contains("brick-official-theme-nord"));
+    assert!(status_html.html().contains("brick-theme-vars"));
+    assert!(status_html.html().contains("--bg:"));
+    assert!(status_html.html().contains("--accent:"));
+}
+
+#[test]
+fn brick_loader_discover_catalogs_bricks_without_loading_them() {
+    let ws = TempDir::new("discover-only");
+    write_file(
+        &ws.path().join("bricks/ui-one/brick.toml"),
+        r#"
+[brick]
+id = "@test/ui-one"
+name = "UI One"
+version = "0.1.0"
+tier = "ui"
+
+[ui]
+slot = "LeftSidebar"
+
+[permissions]
+capabilities = ["ui:slot"]
+"#,
+    );
+    write_file(
+        &ws.path().join("bricks/ui-one/ui/index.html"),
+        "<div>UI One</div>",
+    );
+    write_file(
+        &ws.path().join("bricks/disabled-one/brick.toml"),
+        r#"
+[brick]
+id = "@test/disabled-one"
+version = "0.1.0"
+tier = "ui"
+enabled = false
+
+[ui]
+slot = "RightSidebar"
+
+[permissions]
+capabilities = ["ui:slot"]
+"#,
+    );
+    write_file(
+        &ws.path().join("bricks/disabled-one/ui/index.html"),
+        "<div>Disabled</div>",
+    );
+    write_file(
+        &ws.path().join("bricks/bad-one/brick.toml"),
+        "not = [valid",
+    );
+
+    let host = BrickHost::with_workspace(ws.path());
+    let config = DiscoveryConfig::with_workspace(ws.path());
+    let catalog = BrickLoader::discover(&config);
+
+    // Pure discovery never loads or activates any Brick on BrickHost.
+    assert!(host.loaded_bricks().is_empty());
+    assert_eq!(catalog.len(), 3);
+    assert_eq!(catalog[0].dir_name, "bad-one");
+
+    let ui_entry = catalog
+        .iter()
+        .find(|d| d.id.as_deref() == Some("@test/ui-one"))
+        .expect("expected @test/ui-one in catalog");
+    assert!(ui_entry.enabled);
+    assert!(ui_entry.error.is_none());
+
+    let disabled_entry = catalog
+        .iter()
+        .find(|d| d.id.as_deref() == Some("@test/disabled-one"))
+        .expect("expected @test/disabled-one in catalog");
+    assert!(!disabled_entry.enabled);
+    assert!(disabled_entry.error.is_none());
+
+    let bad_entry = catalog
+        .iter()
+        .find(|d| d.dir_name == "bad-one")
+        .expect("expected bad-one in catalog");
+    assert!(bad_entry.error.is_some());
+}
+
+#[test]
+fn host_slot_overrides_work_across_all_three_tiers_and_persist_in_config() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let cfg_dir = TempDir::new("user-cfg");
+    let cfg_path = cfg_dir.path().join("config.toml");
+
+    let host = BrickHost::with_workspace(&repo_root);
+
+    // Tier 1: @official/welcome-panel defaults to RightSidebar; move to BottomPanel
+    BrickLoader::load_from_dir(&host, &repo_root.join("bricks/welcome-panel")).unwrap();
+    // Tier 2: @official/file-explorer defaults to LeftSidebar; move to RightSidebar
+    BrickLoader::load_from_dir(&host, &repo_root.join("bricks/file-explorer")).unwrap();
+    // Tier 3: @official/git-status-sidecar defaults to RightSidebar; move to StatusBar
+    BrickLoader::load_from_dir(&host, &repo_root.join("bricks/git-status-sidecar")).unwrap();
+
+    host.set_brick_slot("@official/welcome-panel", UiSlot::BottomPanel)
+        .unwrap();
+    host.set_brick_slot("@official/file-explorer", UiSlot::RightSidebar)
+        .unwrap();
+    host.set_brick_slot("@official/git-status-sidecar", UiSlot::StatusBar)
+        .unwrap();
+
+    let bottom = host.slots().render_slot(UiSlot::BottomPanel).unwrap();
+    assert!(bottom.html().contains("brick-official-welcome-panel"));
+    assert!(bottom.html().contains("Welcome to BrickIDE"));
+
+    let right = host.slots().render_slot(UiSlot::RightSidebar).unwrap();
+    assert!(right.html().contains("brick-official-file-explorer"));
+    assert!(!right.html().contains("brick-official-welcome-panel"));
+    assert!(!right.html().contains("brick-official-git-status-sidecar"));
+
+    let status = host.slots().render_slot(UiSlot::StatusBar).unwrap();
+    assert!(status.html().contains("brick-official-git-status-sidecar"));
+
+    // Save overrides to user config and restore into a fresh host before loading Bricks
+    let mut cfg = BrickUserConfig::default();
+    cfg.sync_from_host(&host);
+    cfg.active_theme = Some("@official/theme-nord".to_string());
+    cfg.save_to_path(&cfg_path).unwrap();
+
+    let reloaded_cfg = BrickUserConfig::load_from_path(&cfg_path).unwrap();
+    assert_eq!(
+        reloaded_cfg.active_theme.as_deref(),
+        Some("@official/theme-nord")
+    );
+    assert_eq!(
+        reloaded_cfg.slot_overrides.get("@official/welcome-panel"),
+        Some(&UiSlot::BottomPanel)
+    );
+
+    let host2 = BrickHost::with_workspace(&repo_root);
+    reloaded_cfg.apply_to_host(&host2).unwrap();
+    BrickLoader::load_from_dir(&host2, &repo_root.join("bricks/welcome-panel")).unwrap();
+    assert_eq!(
+        host2.brick_slot("@official/welcome-panel"),
+        Some(UiSlot::BottomPanel)
+    );
+
+    host2.clear_brick_slot("@official/welcome-panel").unwrap();
+    assert_eq!(
+        host2.brick_slot("@official/welcome-panel"),
+        Some(UiSlot::RightSidebar)
+    );
+
+    // Cleanup Tier 3 sidecar cleanly
+    host.unload_brick("@official/git-status-sidecar").unwrap();
 }
