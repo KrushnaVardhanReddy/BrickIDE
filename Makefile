@@ -19,5 +19,5 @@ build: ## Build the brick-ide desktop app
 run: ## Launch the brick-ide Tauri desktop app
 	cargo run -p brick-ide
 
-graph: ## Update the graphify knowledge graph
-	graphify update .
+graph: ## Update the graphify-rs knowledge graph
+	graphify-rs build

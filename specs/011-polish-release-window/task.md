@@ -3,23 +3,23 @@
 **Spec:** [`specs/011-polish-release-window/spec.md`](./spec.md)
 
 ## 1. Dirty-close guards (TDD)
-- [ ] **Red**: bridge tests — closing a dirty buffer returns the confirm fragment (Save /
+- [x] **Red**: bridge tests — closing a dirty buffer returns the confirm fragment (Save /
       Save As / Discard / Cancel), `force: true` closes, saving then closes, clean buffers
       close immediately, quit-with-dirty triggers the confirm loop.
-- [ ] **Green**: implement confirm flow in `src-tauri` (routes + fragments + Tauri
+- [x] **Green**: implement confirm flow in `src-tauri` (routes + fragments + Tauri
       close-requested bridge).
 
 ## 2. Session continuity (TDD)
-- [ ] **Red**: core tests for config serialization round-trip of workspace/buffer paths;
+- [x] **Red**: core tests for config serialization round-trip of workspace/buffer paths;
       bridge tests for startup restore ordering (missing files skipped with `brick:error`,
       remembered buffer active, empty config unchanged startup).
-- [ ] **Green**: extend `BrickUserConfig` + shell startup restore.
+- [x] **Green**: extend `BrickUserConfig` + shell startup restore.
 
 ## 3. Interaction polish (TDD)
-- [ ] **Red**: markup/bridge tests — status bar cursor/file/language segments, menu
+- [x] **Red**: markup/bridge tests — status bar cursor/file/language segments, menu
       accelerator hints and disabled states, Escape single-overlay close, Ctrl+F island
       search hookup, middle-click tab close with guard, aria-selected active tab.
-- [ ] **Green**: implement across `ui/index.html`, status fragments, and the island's
+- [x] **Green**: implement across `ui/index.html`, status fragments, and the island's
       StatusBar extension (spec 008 follow-up).
 
 ## 4. Release QA window

@@ -1438,3 +1438,90 @@ fn editor_codemirror_island_references_search_keymap_and_replace_all() {
     .expect("bricks/editor-codemirror/island.js must exist");
     assert!(island_js.contains("core.buffer_replace_all"));
 }
+
+#[test]
+fn dirty_close_guard_prompts_confirm_and_force_or_save_closes() {
+    let ws = TempWorkspace::new("dirty-close");
+    let state = AppState::with_workspace(&ws.path);
+
+    let active_id = state.active_buffer().unwrap().unwrap().id.as_u64();
+    state
+        .set_buffer_content(brick_sdk::BufferId::new(active_id), "unsaved edits".to_string())
+        .unwrap();
+
+    // Closing dirty buffer without force returns confirm modal and keeps buffer open
+    let resp = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/buffers/close",
+            Some(json!({ "buffer_id": active_id })),
+        )
+        .expect("POST /buffers/close on dirty buffer must succeed");
+    assert!(resp.contains("Save"), "confirm modal must offer Save: {resp}");
+    assert!(resp.contains("Discard"), "confirm modal must offer Discard: {resp}");
+    assert!(resp.contains("Cancel"), "confirm modal must offer Cancel: {resp}");
+    assert_eq!(state.list_buffers().len(), 1, "dirty buffer must still be open");
+
+    // Closing with force: true discards and closes (creating fallback untitled if last)
+    let force_resp = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/buffers/close",
+            Some(json!({ "buffer_id": active_id, "force": true })),
+        )
+        .expect("POST /buffers/close with force:true must succeed");
+    assert!(!force_resp.contains("Discard"), "force close should not re-prompt: {force_resp}");
+    let buffers = state.list_buffers();
+    assert_ne!(buffers[0].id.0, active_id, "original dirty buffer should be closed");
+    assert!(!buffers[0].is_dirty, "fallback buffer should be clean");
+}
+
+#[test]
+fn session_continuity_restores_open_buffers_and_skips_missing() {
+    let ws = TempWorkspace::new("session-restore");
+    let file_a = ws.path.join("a.txt");
+    std::fs::write(&file_a, "hello a").unwrap();
+
+    let cfg_dir = TempWorkspace::new("session-cfg");
+    let cfg_path = cfg_dir.path.join("config.toml");
+    let cfg = brick_core::BrickUserConfig {
+        workspace_root: Some(ws.path.to_string_lossy().into_owned()),
+        open_buffers: vec!["a.txt".to_string(), "missing.txt".to_string()],
+        active_buffer_path: Some("a.txt".to_string()),
+        ..Default::default()
+    };
+    cfg.save_to_path(&cfg_path).unwrap();
+
+    let state = AppState::with_discovery(
+        Some(ws.path.clone()),
+        brick_core::DiscoveryConfig::default(),
+        Some(cfg_path),
+    );
+    let buffers = state.list_buffers();
+    assert!(
+        buffers.iter().any(|b| b.path.as_ref().is_some_and(|p| p.ends_with("a.txt"))),
+        "a.txt should be restored: {buffers:?}"
+    );
+    assert!(
+        !buffers.iter().any(|b| b.path.as_ref().is_some_and(|p| p.ends_with("missing.txt"))),
+        "missing.txt should be skipped"
+    );
+}
+
+#[test]
+fn status_bar_and_ui_polish_contracts() {
+    let ws = TempWorkspace::new("ui-polish");
+    let state = AppState::with_workspace(&ws.path);
+    let status = state
+        .handle_htmx_request("GET", "/status-bar")
+        .expect("GET /status-bar must succeed");
+    assert!(status.contains("Ln 1, Col 1"), "status bar must show cursor position: {status}");
+    assert!(status.contains("Untitled"), "status bar must show active file name: {status}");
+
+    let index_html = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/index.html"),
+    )
+    .expect("ui/index.html must exist");
+    assert!(index_html.contains("activity-bar"), "ui/index.html must have activity-bar");
+    assert!(index_html.contains("Ctrl+P"), "ui/index.html must have Ctrl+P quick open pill");
+}

@@ -86,13 +86,103 @@ pub struct DiscoveredBrick {
     pub error: Option<String>,
 }
 
-/// Persisted user preferences for active Theme Brick and user slot overrides.
+/// Persisted user preferences for active Theme Brick, user slot overrides, session, and disabled bricks.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrickUserConfig {
     #[serde(default)]
     pub active_theme: Option<String>,
     #[serde(default)]
     pub slot_overrides: BTreeMap<String, UiSlot>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub open_buffers: Vec<String>,
+    #[serde(default)]
+    pub active_buffer_path: Option<String>,
+    #[serde(default)]
+    pub disabled_bricks: Vec<String>,
+}
+
+/// Minimal persisted editor settings (`settings.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrickSettings {
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default = "default_tab_size")]
+    pub tab_size: u8,
+    #[serde(default = "default_font_size")]
+    pub font_size: u16,
+}
+
+fn default_tab_size() -> u8 {
+    4
+}
+
+fn default_font_size() -> u16 {
+    14
+}
+
+impl Default for BrickSettings {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            tab_size: default_tab_size(),
+            font_size: default_font_size(),
+        }
+    }
+}
+
+impl BrickSettings {
+    /// Resolves `$BRICK_CONFIG_DIR/settings.json` or `$HOME/.brick/settings.json`.
+    pub fn default_path() -> Option<PathBuf> {
+        if let Ok(custom) = std::env::var("BRICK_CONFIG_DIR") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("settings.json"));
+            }
+        }
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".brick").join("settings.json"))
+    }
+
+    /// Loads settings from `path`, returning `Default` if the file does not exist.
+    pub fn load_from_path(path: &Path) -> Result<Self, BrickError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path).map_err(|err| {
+            BrickError::Internal(format!(
+                "failed to read settings '{}': {err}",
+                path.display()
+            ))
+        })?;
+        serde_json::from_str(&raw).map_err(|err| {
+            BrickError::InvalidManifest(format!(
+                "failed to parse settings '{}': {err}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Persists settings to `path`, creating parent directories if necessary.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), BrickError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                BrickError::Internal(format!(
+                    "failed to create settings dir '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let body = serde_json::to_string_pretty(self).map_err(|err| {
+            BrickError::Internal(format!("failed to serialize settings: {err}"))
+        })?;
+        fs::write(path, body).map_err(|err| {
+            BrickError::Internal(format!(
+                "failed to write settings '{}': {err}",
+                path.display()
+            ))
+        })
+    }
 }
 
 impl BrickUserConfig {

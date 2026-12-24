@@ -1,14 +1,14 @@
     :root {
-      --bg: #0f172a;
-      --panel: #1e293b;
-      --panel-alt: #162033;
-      --border: #334155;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
-      --accent: #f97316;
-      --accent-soft: rgba(249, 115, 22, 0.14);
-      --ok: #22c55e;
-      --warn: #f59e0b;
+      --bg: #1e1e1e;
+      --panel: #252526;
+      --panel-alt: #333333;
+      --border: #3c3c3c;
+      --text: #cccccc;
+      --muted: #858585;
+      --accent: #007acc;
+      --accent-soft: rgba(0, 122, 204, 0.18);
+      --ok: #89d185;
+      --warn: #cca700;
     }
     * { box-sizing: border-box; }
     body {
@@ -333,3 +333,57 @@
       justify-content: space-between;
       gap: 0.4rem;
     }
+
+.activity-bar {
+  width: 44px;
+  background: var(--panel-alt);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0.4rem 0;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+.activity-btn {
+  width: 34px;
+  height: 34px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1rem;
+}
+.activity-btn:hover, .activity-btn.active {
+  color: var(--text);
+  background: var(--accent-soft);
+}
+.quick-open-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.25rem 0.75rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.quick-open-pill kbd {
+  font-family: inherit;
+  font-size: 0.7rem;
+  padding: 0.05rem 0.3rem;
+  border-radius: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.status-file, .status-cursor {
+  padding: 0 0.45rem;
+  border-left: 1px solid var(--border);
+}

@@ -793,3 +793,35 @@ fn host_slot_overrides_work_across_all_three_tiers_and_persist_in_config() {
     // Cleanup Tier 3 sidecar cleanly
     host.unload_brick("@official/git-status-sidecar").unwrap();
 }
+
+#[test]
+fn user_config_roundtrips_session_fields_and_settings_json() {
+    let dir = TempDir::new("user-config-session");
+    let cfg_path = dir.path().join("config.toml");
+    let cfg = BrickUserConfig {
+        active_theme: Some("@official/theme-nord".to_string()),
+        slot_overrides: Default::default(),
+        workspace_root: Some("/tmp/my-workspace".to_string()),
+        open_buffers: vec!["src/main.rs".to_string(), "README.md".to_string()],
+        active_buffer_path: Some("src/main.rs".to_string()),
+        disabled_bricks: vec!["@official/git-status-sidecar".to_string()],
+    };
+    cfg.save_to_path(&cfg_path).unwrap();
+    let loaded = BrickUserConfig::load_from_path(&cfg_path).unwrap();
+    assert_eq!(loaded, cfg);
+
+    let settings_path = dir.path().join("settings.json");
+    let default_settings = brick_core::loader::BrickSettings::load_from_path(&settings_path).unwrap();
+    assert_eq!(default_settings.tab_size, 4);
+    assert_eq!(default_settings.font_size, 14);
+    assert_eq!(default_settings.theme, None);
+
+    let custom_settings = brick_core::loader::BrickSettings {
+        theme: Some("@official/theme-nord".to_string()),
+        tab_size: 2,
+        font_size: 15,
+    };
+    custom_settings.save_to_path(&settings_path).unwrap();
+    let loaded_settings = brick_core::loader::BrickSettings::load_from_path(&settings_path).unwrap();
+    assert_eq!(loaded_settings, custom_settings);
+}

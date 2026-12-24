@@ -15,6 +15,10 @@
       <span>BrickIDE</span>
       <span style="color: var(--muted); font-weight: 400;">Microkernel Core</span>
     </div>
+    <button type="button" class="quick-open-pill" title="Quick Open (Ctrl+P)" x-on:click="openPalette()">
+      <span>Search files &amp; commands…</span>
+      <kbd>Ctrl+P</kbd>
+    </button>
     <div class="toolbar">
       <nav class="menubar" aria-label="Application menu bar" x-on:click.outside="openMenu = null">
         <div class="menu" id="menu-file">
@@ -76,6 +80,12 @@
   </header>
 
   <main class="workspace">
+    <nav class="activity-bar" aria-label="Activity Bar">
+      <button type="button" class="activity-btn" title="Explorer" x-on:click="showBricks = false">📁</button>
+      <button type="button" class="activity-btn" title="Search" x-on:click="openModal('/palette')">🔍</button>
+      <button type="button" class="activity-btn" title="Source Control" x-on:click="showEvents = !showEvents">⎇</button>
+      <button type="button" class="activity-btn" :class="{ 'active': showBricks }" title="Bricks" x-on:click="showBricks = !showBricks">🧱</button>
+    </nav>
     <aside class="sidebar">
       <section id="brick-manager-panel" class="brick-panel" x-show="showBricks">
         <div class="brick-header">

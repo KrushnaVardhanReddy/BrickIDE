@@ -94,19 +94,51 @@ impl AppState {
         };
         let state = Self::init_with_host(host, discovery_config, config_path.clone());
 
+        let mut restored_any = false;
+        let mut active_restore_path: Option<String> = None;
         if let Some(path) = &config_path {
             if let Ok(user_cfg) = BrickUserConfig::load_from_path(path) {
                 let _ = user_cfg.apply_to_host(&state.inner.host);
+                active_restore_path = user_cfg.active_buffer_path.clone();
+                for rel_path in &user_cfg.open_buffers {
+                    match state.dispatch_command("core.open_file", json!({ "path": rel_path })) {
+                        Ok(_) => restored_any = true,
+                        Err(err) => {
+                            let _ = state.inner.host.bus().publish(
+                                "core",
+                                "brick:error",
+                                json!({
+                                    "brick_id": "core",
+                                    "message": format!("failed to restore buffer '{rel_path}': {err}")
+                                }),
+                            );
+                        }
+                    }
+                }
             }
         }
 
         let _ = state.discover_bricks();
-        state
-            .inner
-            .host
-            .buffers()
-            .create_untitled(INITIAL_BUFFER_TEXT)
-            .expect("failed to create initial untitled buffer");
+        if !restored_any {
+            state
+                .inner
+                .host
+                .buffers()
+                .create_untitled(INITIAL_BUFFER_TEXT)
+                .expect("failed to create initial untitled buffer");
+        } else if let Some(active_path) = active_restore_path {
+            if let Some(buf) = state
+                .list_buffers()
+                .into_iter()
+                .find(|b| b.path.as_deref() == Some(Path::new(active_path.as_str())))
+            {
+                let _ = state
+                    .inner
+                    .host
+                    .buffers()
+                    .set_active_buffer(buf.id);
+            }
+        }
 
         state
     }
@@ -477,6 +509,24 @@ impl AppState {
             return;
         };
 
+        let buffers = self.list_buffers();
+        let active_id = self.active_buffer().ok().flatten().map(|b| b.id.0);
+        let open_buffers: Vec<String> = buffers
+            .iter()
+            .filter_map(|b| b.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+            .collect();
+        let active_buffer_path = active_id.and_then(|aid| {
+            buffers
+                .iter()
+                .find(|b| b.id.0 == aid)
+                .and_then(|b| b.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+        });
+        let workspace_root = self
+            .inner
+            .host
+            .workspace_root()
+            .map(|p| p.to_string_lossy().into_owned());
+
         let mut cfg = BrickUserConfig {
             active_theme: self
                 .inner
@@ -485,6 +535,10 @@ impl AppState {
                 .expect("active_theme_brick lock poisoned")
                 .clone(),
             slot_overrides: Default::default(),
+            workspace_root,
+            open_buffers,
+            active_buffer_path,
+            disabled_bricks: Vec::new(),
         };
         cfg.sync_from_host(&self.inner.host);
         let _ = cfg.save_to_path(&path);
@@ -763,9 +817,19 @@ impl AppState {
                 .ok()
                 .and_then(|v| v["path"].as_str().map(str::to_string))
                 .unwrap_or_else(|| "No workspace".to_string());
-            let escaped = escape_html(&ws_path);
+            let escaped_ws = escape_html(&ws_path);
+            let active_buf = self.active_buffer().ok().flatten();
+            let file_label = active_buf
+                .as_ref()
+                .and_then(|b| b.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "Untitled".to_string());
+            let escaped_file = escape_html(&file_label);
+            let (line, col) = active_buf
+                .as_ref()
+                .map(|b| (b.cursor.line + 1, b.cursor.column + 1))
+                .unwrap_or((1, 1));
             return Ok(format!(
-                r#"<span class="status-workspace" title="Active workspace">{escaped}</span>{html}"#
+                r#"<span class="status-workspace" title="Active workspace">{escaped_ws}</span><span class="status-file" title="Active file">{escaped_file}</span><span class="status-cursor" title="Cursor position">Ln {line}, Col {col}</span>{html}"#
             ));
         }
         Ok(html)
@@ -803,6 +867,9 @@ impl AppState {
             if let Some(slot_slug) = clean_path.strip_prefix("/slots/") {
                 let slot = parse_slot_slug(slot_slug)?;
                 return self.render_slot(slot);
+            }
+            if clean_path == "/status-bar" {
+                return self.render_slot(UiSlot::StatusBar);
             }
             if clean_path == "/events" {
                 return Ok(self.render_events_fragment());
@@ -858,6 +925,33 @@ impl AppState {
                     .as_u64()
                     .or_else(|| payload["bufferId"].as_u64())
                     .ok_or_else(|| "missing 'buffer_id'".to_string())?;
+                let force = payload["force"].as_bool().unwrap_or(false);
+                if !force {
+                    if let Some(dirty_buf) = self
+                        .list_buffers()
+                        .into_iter()
+                        .find(|b| b.id.0 == id && b.is_dirty)
+                    {
+                        let title_owned = dirty_buf
+                            .path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Untitled".to_string());
+                        let title = escape_html(&title_owned);
+                        return Ok(format!(
+                            r##"<div id="dirty-close-modal" class="modal-card" data-buffer-id="{id}">
+  <h3>Unsaved Changes</h3>
+  <p>Save changes to <strong>{title}</strong> before closing?</p>
+  <div class="modal-actions">
+    <button type="button" class="btn-primary" data-action="save-and-close" data-buffer-id="{id}">Save</button>
+    <button type="button" data-action="save-as-and-close" data-buffer-id="{id}">Save As</button>
+    <button type="button" class="btn-danger" hx-post="/buffers/close" hx-vals='{{"buffer_id":{id},"force":true}}' hx-target="#buffer-tabs-host" hx-swap="innerHTML">Discard</button>
+    <button type="button" data-action="cancel-modal">Cancel</button>
+  </div>
+</div>"##
+                        ));
+                    }
+                }
                 self.close_buffer(id)?;
                 return Ok(self.render_buffer_tabs_fragment());
             }
