@@ -27,15 +27,15 @@
             type="button"
             class="menu-button"
             :aria-expanded="fileMenuExpanded"
-            x-on:click="toggleMenu('file')"
+            x-on:click="toggleFileMenu()"
             x-text="fileMenuLabel"
           >File</button>
           <div class="menu-dropdown" x-show="isFileMenuOpen" x-cloak>
             <button type="button" class="menu-item" x-on:click="newBuffer()">New Buffer</button>
-            <button type="button" class="menu-item" x-on:click="openModal('/files/open')">Open File…</button>
-            <button type="button" class="menu-item" x-on:click="openModal('/workspace/open')">Open Folder…</button>
+            <button type="button" class="menu-item" x-on:click="openFileModal()">Open File…</button>
+            <button type="button" class="menu-item" x-on:click="openWorkspaceModal()">Open Folder…</button>
             <button type="button" class="menu-item" x-on:click="save()">Save</button>
-            <button type="button" class="menu-item" x-on:click="openModal('/files/save')">Save As…</button>
+            <button type="button" class="menu-item" x-on:click="openSaveAsModal()">Save As…</button>
             <button type="button" class="menu-item" x-on:click="closeActiveBuffer()">Close Buffer</button>
             <button type="button" class="menu-item" x-on:click="revertActiveBuffer()">Revert Buffer</button>
           </div>
@@ -45,7 +45,7 @@
             type="button"
             class="menu-button"
             :aria-expanded="editMenuExpanded"
-            x-on:click="toggleMenu('edit')"
+            x-on:click="toggleEditMenu()"
             x-text="editMenuLabel"
           >Edit</button>
           <div class="menu-dropdown" x-show="isEditMenuOpen" x-cloak>
@@ -58,7 +58,7 @@
             type="button"
             class="menu-button"
             :aria-expanded="viewMenuExpanded"
-            x-on:click="toggleMenu('view')"
+            x-on:click="toggleViewMenu()"
             x-text="viewMenuLabel"
           >View</button>
           <div class="menu-dropdown" x-show="isViewMenuOpen" x-cloak>
@@ -83,7 +83,7 @@
   <main class="workspace">
     <nav class="activity-bar" aria-label="Activity Bar">
       <button type="button" class="activity-btn" title="Explorer" x-on:click="hideBricks()">📁</button>
-      <button type="button" class="activity-btn" title="Search" x-on:click="openModal('/palette')">🔍</button>
+      <button type="button" class="activity-btn" title="Search" x-on:click="openPalette()">🔍</button>
       <button type="button" class="activity-btn" title="Source Control" x-on:click="toggleEvents()">⎇</button>
       <button type="button" class="activity-btn" :class="bricksButtonClass" title="Bricks" x-on:click="toggleBricks()">🧱</button>
     </nav>
@@ -106,7 +106,7 @@
               <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;">
                 <strong x-text="b.name"></strong>
                 <div style="display:flex;gap:0.25rem;align-items:center;">
-                  <span class="badge" :class="brickBadgeClass(b)" x-text="b.tier"></span>
+                  <span class="badge" :class="b.badgeClass" x-text="b.tier"></span>
                   <template x-if="b.is_theme">
                     <span class="badge badge-clean">theme</span>
                   </template>
@@ -120,10 +120,11 @@
                 <select
                   aria-label="Brick Slot"
                   style="flex:1;min-width:0;padding:0.2rem 0.35rem;font-size:0.72rem;"
-                  :value="brickSlotValue(b)"
-                  x-on:change="onBrickSlotChange(b, $event)"
+                  :value="b.slotValue"
+                  :data-brick-id="b.id"
+                  x-on:change="onBrickSlotChange"
                 >
-                  <option value="" x-text="brickDefaultSlotLabel(b)"></option>
+                  <option value="" x-text="b.defaultSlotLabel"></option>
                   <option value="LeftSidebar">LeftSidebar</option>
                   <option value="RightSidebar">RightSidebar</option>
                   <option value="BottomPanel">BottomPanel</option>
@@ -134,10 +135,11 @@
                 </select>
                 <button
                   type="button"
-                  :class="brickToggleButtonClass(b)"
-                  :disabled="isBrickToggleDisabled(b)"
-                  x-on:click="toggleBrick(b)"
-                  x-text="brickToggleLabel(b)"
+                  :class="b.toggleButtonClass"
+                  :disabled="b.toggleDisabled"
+                  :data-brick-id="b.id"
+                  x-on:click="onToggleBrick"
+                  x-text="b.toggleLabel"
                 ></button>
               </div>
             </div>

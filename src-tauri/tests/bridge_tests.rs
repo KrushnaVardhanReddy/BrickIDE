@@ -1317,8 +1317,10 @@ fn htmx_workspace_open_modal_post_and_status_bar_path() {
 
     // 1. File menu in index.html exposes "Open Folder…"
     let index_html = include_str!("../ui/index.html");
+    let shell_js = include_str!("../ui/shell.js");
     assert!(
-        index_html.contains("openModal('/workspace/open')")
+        index_html.contains("openWorkspaceModal()")
+            && shell_js.contains("openModal(\"/workspace/open\")")
             && index_html.contains("Open Folder"),
         "index.html File menu must expose Open Folder…"
     );

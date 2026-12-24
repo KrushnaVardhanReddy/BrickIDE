@@ -132,6 +132,24 @@
         closeMenu() {
           this.openMenu = null;
         },
+        toggleFileMenu() {
+          this.toggleMenu("file");
+        },
+        toggleEditMenu() {
+          this.toggleMenu("edit");
+        },
+        toggleViewMenu() {
+          this.toggleMenu("view");
+        },
+        openFileModal() {
+          this.openModal("/files/open");
+        },
+        openWorkspaceModal() {
+          this.openModal("/workspace/open");
+        },
+        openSaveAsModal() {
+          this.openModal("/files/save");
+        },
         toggleBricks() {
           this.showBricks = !this.showBricks;
         },
@@ -147,8 +165,18 @@
         brickSlotValue(b) {
           return b.slot_override || "";
         },
-        onBrickSlotChange(b, evt) {
-          this.changeBrickSlot(b.id, evt.target.value);
+        onBrickSlotChange(evt) {
+          const brickId = evt?.target?.dataset?.brickId;
+          if (brickId) {
+            this.changeBrickSlot(brickId, evt.target.value);
+          }
+        },
+        onToggleBrick(evt) {
+          const brickId = evt?.currentTarget?.dataset?.brickId;
+          const brick = this.bricks.find((item) => item.id === brickId);
+          if (brick) {
+            this.toggleBrick(brick);
+          }
         },
         brickDefaultSlotLabel(b) {
           return "Default (" + (b.default_slot || "Headless") + ")";
@@ -436,7 +464,16 @@
           const tauri = window.__TAURI__;
           if (!tauri || !tauri.core) return;
           try {
-            this.bricks = await tauri.core.invoke("list_bricks");
+            const rawBricks = await tauri.core.invoke("list_bricks");
+            this.bricks = rawBricks.map((b) => ({
+              ...b,
+              badgeClass: b.loaded ? "badge-clean" : "badge-dirty",
+              slotValue: b.slot_override || "",
+              defaultSlotLabel: "Default (" + (b.default_slot || "Headless") + ")",
+              toggleButtonClass: b.loaded ? "btn-ghost" : "btn-primary",
+              toggleDisabled: !b.enabled || Boolean(b.error),
+              toggleLabel: b.loaded ? "Unload" : "Load",
+            }));
           } catch (err) {
             console.error("Failed to list bricks:", err);
           }
