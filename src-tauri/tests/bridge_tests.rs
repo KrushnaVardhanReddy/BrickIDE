@@ -936,3 +936,155 @@ fn ui_index_html_exposes_file_menu_and_editor_refresh_events() {
         "editor must not refresh on buffer:changed to avoid clobbering typing"
     );
 }
+
+#[test]
+fn htmx_buffers_routes_list_activate_close_revert_and_last_buffer_fallback() {
+    let ws = TempWorkspace::new("buffers-routes");
+    std::fs::write(ws.path.join("alpha.txt"), "alpha-disk").unwrap();
+    std::fs::write(ws.path.join("beta<1>.txt"), "beta-disk").unwrap();
+
+    let state = AppState::with_workspace(&ws.path);
+    // Open alpha.txt and beta<1>.txt
+    state
+        .handle_htmx_request_with_params("POST", "/files/open", Some(json!({ "path": "alpha.txt" })))
+        .unwrap();
+    state
+        .handle_htmx_request_with_params("POST", "/files/open", Some(json!({ "path": "beta<1>.txt" })))
+        .unwrap();
+
+    let buffers = state.list_buffers();
+    assert_eq!(buffers.len(), 3); // initial untitled + alpha.txt + beta<1>.txt
+    let alpha_id = buffers
+        .iter()
+        .find(|b| b.path.as_deref().map(|p| p.ends_with("alpha.txt")).unwrap_or(false))
+        .unwrap()
+        .id
+        .as_u64();
+    let beta_id = buffers
+        .iter()
+        .find(|b| b.path.as_deref().map(|p| p.ends_with("beta<1>.txt")).unwrap_or(false))
+        .unwrap()
+        .id
+        .as_u64();
+
+    // Edit alpha.txt so it becomes dirty
+    state
+        .apply_buffer_edit(
+            brick_sdk::BufferId::new(alpha_id),
+            brick_sdk::TextEdit::Insert {
+                offset: 10,
+                text: "-dirty".into(),
+            },
+        )
+        .unwrap();
+
+    // GET /buffers returns tab-strip fragment with escaped title, dirty dot, active highlight, and close buttons
+    let strip = state.handle_htmx_request("GET", "/buffers").unwrap();
+    assert!(strip.contains("alpha.txt"), "strip missing alpha.txt: {strip}");
+    assert!(
+        strip.contains("beta&lt;1&gt;.txt"),
+        "strip must HTML-escape tab titles: {strip}"
+    );
+    assert!(strip.contains("hx-post=\"/buffers/activate\""), "strip missing activate: {strip}");
+    assert!(strip.contains("hx-post=\"/buffers/close\""), "strip missing close: {strip}");
+    assert!(strip.contains("dirty"), "strip missing dirty indicator: {strip}");
+    assert!(strip.contains("active"), "strip missing active highlight: {strip}");
+
+    // POST /buffers/activate switches active buffer
+    let activated_strip = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/buffers/activate",
+            Some(json!({ "buffer_id": alpha_id })),
+        )
+        .unwrap();
+    assert_eq!(
+        state.active_buffer().unwrap().unwrap().id.as_u64(),
+        alpha_id
+    );
+    assert!(activated_strip.contains("alpha.txt"));
+
+    // POST /buffers/revert restores disk content and clears dirty
+    let reverted_strip = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/buffers/revert",
+            Some(json!({ "buffer_id": alpha_id })),
+        )
+        .unwrap();
+    assert_eq!(
+        state.active_buffer().unwrap().unwrap().content,
+        "alpha-disk"
+    );
+    assert!(!state.active_buffer().unwrap().unwrap().is_dirty);
+    assert!(reverted_strip.contains("alpha.txt"));
+
+    // Unknown buffer_id returns NotFound error fragment
+    let unknown_err = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/buffers/activate",
+            Some(json!({ "buffer_id": 99999 })),
+        )
+        .unwrap_err();
+    assert!(
+        unknown_err.to_lowercase().contains("not found"),
+        "expected NotFound error, got: {unknown_err}"
+    );
+
+    // Close all buffers; closing the last buffer must create a fresh untitled buffer
+    for b in state.list_buffers() {
+        state
+            .handle_htmx_request_with_params(
+                "POST",
+                "/buffers/close",
+                Some(json!({ "buffer_id": b.id.as_u64() })),
+            )
+            .unwrap();
+    }
+    let remaining = state.list_buffers();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "closing the last buffer must create a fresh untitled buffer"
+    );
+    assert!(remaining[0].path.is_none());
+    let _ = beta_id;
+}
+
+#[test]
+fn ui_index_html_exposes_tab_strip_and_close_revert_menu_entries() {
+    let html = include_str!("../ui/index.html");
+    assert!(
+        html.contains("/buffers"),
+        "index.html must load /buffers tab strip"
+    );
+    assert!(
+        html.contains("Close Buffer"),
+        "File menu must include Close Buffer"
+    );
+    assert!(
+        html.contains("Revert Buffer"),
+        "File menu must include Revert Buffer"
+    );
+    assert!(
+        html.contains("core.close_buffer"),
+        "Close Buffer must dispatch core.close_buffer"
+    );
+    assert!(
+        html.contains("core.revert_buffer"),
+        "Revert Buffer must dispatch core.revert_buffer"
+    );
+    for topic in [
+        "buffer:opened",
+        "buffer:active_changed",
+        "buffer:closed",
+        "buffer:saved",
+        "workspace:file_saved",
+    ] {
+        assert!(
+            html.contains(topic),
+            "index.html must refresh tab strip on {topic}"
+        );
+    }
+}

@@ -1031,3 +1031,187 @@ fn core_save_file_rejects_symlink_escapes_outside_workspace_root() {
     assert!(!outside_dir.join("new.md").exists());
     let _ = std::fs::remove_dir_all(&outside_dir);
 }
+
+#[test]
+fn core_list_close_and_revert_buffer_commands_and_errors() {
+    let ws = Spec003TempWorkspace::new("spec004-cmds");
+    std::fs::write(ws.path.join("a.txt"), "alpha").unwrap();
+    std::fs::write(ws.path.join("b.txt"), "beta").unwrap();
+
+    let host = BrickHost::with_workspace(&ws.path);
+    host.bus()
+        .dispatch_command("core.open_file", json!({ "path": "a.txt" }))
+        .unwrap();
+    let b_res = host
+        .bus()
+        .dispatch_command("core.open_file", json!({ "path": "b.txt" }))
+        .unwrap();
+    let b_id = b_res["buffer_id"].as_u64().unwrap();
+
+    // core.list_buffers returns ordered snapshots
+    let list_res = host
+        .bus()
+        .dispatch_command("core.list_buffers", json!({}))
+        .unwrap();
+    let arr = list_res["buffers"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert!(arr[0]["id"].as_u64().unwrap() < arr[1]["id"].as_u64().unwrap());
+
+    // Edit b.txt and revert via core.revert_buffer
+    host.buffers()
+        .apply_edit(
+            brick_sdk::BufferId::new(b_id),
+            TextEdit::Insert {
+                offset: 4,
+                text: "!".into(),
+            },
+        )
+        .unwrap();
+    let rev_res = host
+        .bus()
+        .dispatch_command("core.revert_buffer", json!({ "buffer_id": b_id }))
+        .unwrap();
+    assert_eq!(rev_res["buffer_id"], b_id);
+    assert_eq!(
+        host.buffers()
+            .get(brick_sdk::BufferId::new(b_id))
+            .unwrap()
+            .content,
+        "beta"
+    );
+
+    // core.close_buffer closes b_id
+    host.bus()
+        .dispatch_command("core.close_buffer", json!({ "buffer_id": b_id }))
+        .unwrap();
+    assert!(matches!(
+        host.buffers().get(brick_sdk::BufferId::new(b_id)),
+        Err(BrickError::NotFound(_))
+    ));
+
+    // Unknown buffer_id returns NotFound
+    assert!(matches!(
+        host.bus()
+            .dispatch_command("core.close_buffer", json!({ "buffer_id": 99999 })),
+        Err(BrickError::NotFound(_))
+    ));
+    assert!(matches!(
+        host.bus()
+            .dispatch_command("core.revert_buffer", json!({ "buffer_id": 99999 })),
+        Err(BrickError::NotFound(_))
+    ));
+}
+
+#[test]
+fn core_open_and_reveal_dedupe_existing_buffer_by_path() {
+    let ws = Spec003TempWorkspace::new("spec004-dedupe");
+    std::fs::write(ws.path.join("a.txt"), "alpha").unwrap();
+    std::fs::write(ws.path.join("b.txt"), "beta").unwrap();
+
+    let host = BrickHost::with_workspace(&ws.path);
+    let a1 = host
+        .bus()
+        .dispatch_command("core.open_file", json!({ "path": "a.txt" }))
+        .unwrap();
+    let a1_id = a1["buffer_id"].as_u64().unwrap();
+
+    let b1 = host
+        .bus()
+        .dispatch_command("core.open_file", json!({ "path": "b.txt" }))
+        .unwrap();
+    let b1_id = b1["buffer_id"].as_u64().unwrap();
+    assert_eq!(host.buffers().active_buffer_id().unwrap().as_u64(), b1_id);
+
+    // Opening a.txt again must activate a1_id instead of creating a new buffer
+    let a2 = host
+        .bus()
+        .dispatch_command("core.open_file", json!({ "path": "a.txt" }))
+        .unwrap();
+    assert_eq!(a2["buffer_id"].as_u64().unwrap(), a1_id);
+    assert_eq!(host.buffers().active_buffer_id().unwrap().as_u64(), a1_id);
+    assert_eq!(host.buffers().list().len(), 2);
+
+    // Revealing b.txt must activate b1_id without creating a duplicate
+    let b2 = host
+        .bus()
+        .dispatch_command("core.reveal_buffer", json!({ "path": "b.txt" }))
+        .unwrap();
+    assert_eq!(b2["buffer_id"].as_u64().unwrap(), b1_id);
+    assert_eq!(host.buffers().active_buffer_id().unwrap().as_u64(), b1_id);
+    assert_eq!(host.buffers().list().len(), 2);
+}
+
+#[test]
+fn core_save_file_rejects_oversize_and_respects_explicit_buffer_id_and_event_fields() {
+    let ws = Spec003TempWorkspace::new("spec004-save-checks");
+    std::fs::write(ws.path.join("a.txt"), "alpha").unwrap();
+    std::fs::write(ws.path.join("b.txt"), "beta").unwrap();
+
+    let host = BrickHost::with_workspace(&ws.path);
+    let events: Arc<Mutex<Vec<BrickEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_clone = Arc::clone(&events);
+    host.bus()
+        .subscribe(
+            "test-save-listener",
+            "workspace:file_saved",
+            Arc::new(move |ev| {
+                events_clone.lock().unwrap().push(ev.clone());
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    let a_id = host
+        .bus()
+        .dispatch_command("core.open_file", json!({ "path": "a.txt" }))
+        .unwrap()["buffer_id"]
+        .as_u64()
+        .unwrap();
+    let _b_id = host
+        .bus()
+        .dispatch_command("core.open_file", json!({ "path": "b.txt" }))
+        .unwrap()["buffer_id"]
+        .as_u64()
+        .unwrap();
+
+    // Edit a.txt while b.txt is active, then save a.txt via explicit buffer_id
+    host.buffers()
+        .apply_edit(
+            brick_sdk::BufferId::new(a_id),
+            TextEdit::Insert {
+                offset: 5,
+                text: "2".into(),
+            },
+        )
+        .unwrap();
+    host.bus()
+        .dispatch_command("core.save_file", json!({ "buffer_id": a_id }))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(ws.path.join("a.txt")).unwrap(),
+        "alpha2"
+    );
+
+    let evs = events.lock().unwrap();
+    let saved_ev = evs.last().expect("expected workspace:file_saved");
+    assert_eq!(saved_ev.payload["buffer_id"], a_id);
+    assert_eq!(saved_ev.payload["path"], "a.txt");
+    assert!(saved_ev.payload["bytes"].as_u64().unwrap() == 6);
+
+    // Oversize (>1 MiB) rejection
+    let big = "x".repeat(1024 * 1024 + 1);
+    host.buffers()
+        .apply_edit(
+            brick_sdk::BufferId::new(a_id),
+            TextEdit::Insert {
+                offset: 0,
+                text: big,
+            },
+        )
+        .unwrap();
+    let err = host
+        .bus()
+        .dispatch_command("core.save_file", json!({ "buffer_id": a_id }))
+        .expect_err("expected oversize save rejection");
+    assert!(matches!(err, BrickError::InvalidInput(_)));
+}

@@ -495,6 +495,50 @@ impl AppState {
             .map_err(|err| err.to_string())
     }
 
+    /// Returns snapshots of all open buffers ordered by `BufferId` ascending.
+    pub fn list_buffers(&self) -> Vec<BufferSnapshot> {
+        self.inner.host.buffers().list()
+    }
+
+    /// Closes `buffer_id`. If it was the last open buffer, creates a fresh untitled buffer.
+    pub fn close_buffer(&self, buffer_id: u64) -> Result<(), String> {
+        let id = BufferId::new(buffer_id);
+        self.inner
+            .host
+            .buffers()
+            .close(id)
+            .map_err(|err| err.to_string())?;
+        if self.inner.host.buffers().list().is_empty() {
+            let new_id = self
+                .inner
+                .host
+                .buffers()
+                .create_untitled("")
+                .map_err(|err| err.to_string())?;
+            self.inner
+                .host
+                .buffers()
+                .set_active_buffer(new_id)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Reverts `buffer_id` to its on-disk content and returns the updated snapshot.
+    pub fn revert_buffer(&self, buffer_id: u64) -> Result<BufferSnapshot, String> {
+        let id = BufferId::new(buffer_id);
+        self.inner
+            .host
+            .buffers()
+            .revert(id)
+            .map_err(|err| err.to_string())?;
+        self.inner
+            .host
+            .buffers()
+            .get(id)
+            .map_err(|err| err.to_string())
+    }
+
     /// Creates a new untitled buffer and returns its snapshot.
     pub fn create_buffer(&self, initial_content: String) -> Result<BufferSnapshot, String> {
         let id = self
@@ -712,6 +756,9 @@ impl AppState {
             if clean_path == "/events" {
                 return Ok(self.render_events_fragment());
             }
+            if clean_path == "/buffers" {
+                return Ok(self.render_buffer_tabs_fragment());
+            }
             if clean_path == "/buffers/active" {
                 let snap = self.active_buffer()?;
                 return serde_json::to_string(&snap).map_err(|err| err.to_string());
@@ -732,6 +779,34 @@ impl AppState {
 
         if method == "POST" {
             let payload = params.unwrap_or_else(|| json!({}));
+            if clean_path == "/buffers/activate" {
+                let id = payload["buffer_id"]
+                    .as_u64()
+                    .or_else(|| payload["bufferId"].as_u64())
+                    .ok_or_else(|| "missing 'buffer_id'".to_string())?;
+                self.inner
+                    .host
+                    .buffers()
+                    .set_active_buffer(BufferId::new(id))
+                    .map_err(|err| err.to_string())?;
+                return Ok(self.render_buffer_tabs_fragment());
+            }
+            if clean_path == "/buffers/close" {
+                let id = payload["buffer_id"]
+                    .as_u64()
+                    .or_else(|| payload["bufferId"].as_u64())
+                    .ok_or_else(|| "missing 'buffer_id'".to_string())?;
+                self.close_buffer(id)?;
+                return Ok(self.render_buffer_tabs_fragment());
+            }
+            if clean_path == "/buffers/revert" {
+                let id = payload["buffer_id"]
+                    .as_u64()
+                    .or_else(|| payload["bufferId"].as_u64())
+                    .ok_or_else(|| "missing 'buffer_id'".to_string())?;
+                self.revert_buffer(id)?;
+                return Ok(self.render_buffer_tabs_fragment());
+            }
             if clean_path == "/files/open" {
                 let path = match extract_path_payload(&payload) {
                     Ok(path) => path,
@@ -885,6 +960,35 @@ impl AppState {
                 <p style="margin:0.45rem 0 0;color:var(--warn);font-size:0.78rem;">{escaped_message}</p>
             </section>"##
         )
+    }
+
+    fn render_buffer_tabs_fragment(&self) -> String {
+        let active_id = self.inner.host.buffers().active_buffer_id();
+        let buffers = self.list_buffers();
+        let mut html = String::from(r#"<div class="buffer-tabs" role="tablist">"#);
+        for snap in buffers {
+            let id = snap.id.as_u64();
+            let is_active = active_id == Some(snap.id);
+            let raw_title = snap
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("Untitled {id}"));
+            let title = escape_html(&raw_title);
+            let active_cls = if is_active { " active" } else { "" };
+            let dirty_cls = if snap.is_dirty { " dirty" } else { "" };
+            let dirty_dot = if snap.is_dirty {
+                r#"<span class="tab-dirty-dot" title="Unsaved changes">●</span>"#
+            } else {
+                ""
+            };
+            html.push_str(&format!(
+                r##"<div class="buffer-tab{active_cls}{dirty_cls}" role="tab" aria-selected="{is_active}"><button type="button" class="tab-activate" hx-post="/buffers/activate" hx-vals='{{"buffer_id":{id}}}' hx-target="#buffer-tabs-host" hx-swap="innerHTML">{title}{dirty_dot}</button><button type="button" class="tab-close" title="Close Buffer" hx-post="/buffers/close" hx-vals='{{"buffer_id":{id}}}' hx-target="#buffer-tabs-host" hx-swap="innerHTML">×</button></div>"##
+            ));
+        }
+        html.push_str("</div>");
+        html
     }
 
     fn render_events_fragment(&self) -> String {

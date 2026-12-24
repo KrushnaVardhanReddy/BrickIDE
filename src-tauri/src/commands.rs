@@ -8,6 +8,21 @@ pub fn get_active_buffer(state: State<'_, AppState>) -> Result<Option<BufferSnap
 }
 
 #[tauri::command]
+pub fn list_buffers(state: State<'_, AppState>) -> Vec<BufferSnapshot> {
+    state.list_buffers()
+}
+
+#[tauri::command]
+pub fn close_buffer(state: State<'_, AppState>, buffer_id: u64) -> Result<(), String> {
+    state.close_buffer(buffer_id)
+}
+
+#[tauri::command]
+pub fn revert_buffer(state: State<'_, AppState>, buffer_id: u64) -> Result<BufferSnapshot, String> {
+    state.revert_buffer(buffer_id)
+}
+
+#[tauri::command]
 pub fn create_buffer(
     state: State<'_, AppState>,
     initial_content: String,

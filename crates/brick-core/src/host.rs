@@ -268,7 +268,11 @@ impl BrickHost {
                         BrickError::InvalidInput("core.open_file requires non-empty 'path'".into())
                     })?;
                 let (canon_path, content) = host.read_workspace_file(rel_path)?;
-                let id = host.buffers.open_text(Some(canon_path.clone()), content)?;
+                let id = if let Some(existing_id) = host.buffers.find_by_path(&canon_path) {
+                    existing_id
+                } else {
+                    host.buffers.open_text(Some(canon_path.clone()), content)?
+                };
                 host.buffers.set_active_buffer(id)?;
                 Ok(json!({
                     "buffer_id": id.as_u64(),
@@ -326,11 +330,110 @@ impl BrickHost {
                     json!({
                         "path": rel_path,
                         "buffer_id": buffer_id.as_u64(),
+                        "bytes": snap.content.len(),
                     }),
                 )?;
                 Ok(json!({
                     "buffer_id": buffer_id.as_u64(),
                     "path": rel_path,
+                }))
+            }),
+        );
+
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.reveal_buffer",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let rel_path = payload["path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        BrickError::InvalidInput("core.reveal_buffer requires non-empty 'path'".into())
+                    })?;
+                let (canon_path, content) = host.read_workspace_file(rel_path)?;
+                let id = if let Some(existing_id) = host.buffers.find_by_path(&canon_path) {
+                    existing_id
+                } else {
+                    host.buffers.open_text(Some(canon_path), content)?
+                };
+                host.buffers.set_active_buffer(id)?;
+                Ok(json!({
+                    "buffer_id": id.as_u64(),
+                    "path": rel_path,
+                }))
+            }),
+        );
+
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.list_buffers",
+            Arc::new(move |_cmd, _payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let buffers: Vec<serde_json::Value> = host
+                    .buffers
+                    .list()
+                    .into_iter()
+                    .map(|snap| {
+                        json!({
+                            "id": snap.id.as_u64(),
+                            "path": snap.path.map(|p| p.to_string_lossy().into_owned()),
+                            "version": snap.version,
+                            "is_dirty": snap.is_dirty,
+                            "content": snap.content,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "buffers": buffers }))
+            }),
+        );
+
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.close_buffer",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let id = payload["buffer_id"]
+                    .as_u64()
+                    .or_else(|| payload["bufferId"].as_u64())
+                    .map(BufferId::new)
+                    .ok_or_else(|| {
+                        BrickError::InvalidInput("core.close_buffer requires 'buffer_id'".into())
+                    })?;
+                host.buffers.close(id)?;
+                Ok(json!({ "buffer_id": id.as_u64() }))
+            }),
+        );
+
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.revert_buffer",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let id = payload["buffer_id"]
+                    .as_u64()
+                    .or_else(|| payload["bufferId"].as_u64())
+                    .map(BufferId::new)
+                    .ok_or_else(|| {
+                        BrickError::InvalidInput("core.revert_buffer requires 'buffer_id'".into())
+                    })?;
+                let version = host.buffers.revert(id)?;
+                Ok(json!({
+                    "buffer_id": id.as_u64(),
+                    "version": version,
                 }))
             }),
         );

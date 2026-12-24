@@ -398,6 +398,24 @@ impl BufferManager {
             .ok_or_else(|| BrickError::NotFound(format!("buffer {id} not found")))
     }
 
+    /// Returns snapshots of all open buffers ordered by `BufferId` ascending.
+    pub fn list(&self) -> Vec<BufferSnapshot> {
+        let inner = self.inner.read().expect("buffer lock poisoned");
+        let mut snaps: Vec<BufferSnapshot> = inner.buffers.values().map(TextBuffer::snapshot).collect();
+        snaps.sort_by_key(|s| s.id.as_u64());
+        snaps
+    }
+
+    /// Finds an open buffer whose path matches `path`.
+    pub fn find_by_path(&self, path: &Path) -> Option<BufferId> {
+        let inner = self.inner.read().expect("buffer lock poisoned");
+        inner
+            .buffers
+            .iter()
+            .find(|(_, buf)| buf.path().map(PathBuf::as_path) == Some(path))
+            .map(|(id, _)| *id)
+    }
+
     /// Returns the currently active buffer ID, if any.
     pub fn active_buffer_id(&self) -> Option<BufferId> {
         self.inner
@@ -536,6 +554,62 @@ impl BufferManager {
                 "buffer_id": id.as_u64(),
                 "path": path_str,
                 "version": version,
+            }),
+        )?;
+        Ok(version)
+    }
+
+    /// Re-reads the buffer's on-disk file, replaces content as a single undoable edit,
+    /// resets dirty tracking, and emits `buffer:changed` and `buffer:reverted`.
+    pub fn revert(&self, id: BufferId) -> Result<u64, BrickError> {
+        let path = {
+            let inner = self.inner.read().expect("buffer lock poisoned");
+            let buf = inner
+                .buffers
+                .get(&id)
+                .ok_or_else(|| BrickError::NotFound(format!("buffer {id} not found")))?;
+            buf.path().cloned().ok_or_else(|| {
+                BrickError::InvalidInput(format!("cannot revert untitled buffer {id}"))
+            })?
+        };
+
+        let disk_content = std::fs::read_to_string(&path).map_err(|err| {
+            BrickError::Internal(format!("failed to read '{}': {err}", path.display()))
+        })?;
+
+        let (version, is_dirty, path_str) = {
+            let mut inner = self.inner.write().expect("buffer lock poisoned");
+            let buf = inner
+                .buffers
+                .get_mut(&id)
+                .ok_or_else(|| BrickError::NotFound(format!("buffer {id} not found")))?;
+            let current_len = buf.content().len();
+            buf.apply_edit(TextEdit::Replace {
+                start: 0,
+                end: current_len,
+                text: disk_content,
+            })?;
+            buf.mark_saved(None);
+            (
+                buf.version(),
+                buf.is_dirty(),
+                buf.path().map(|p| p.to_string_lossy().into_owned()),
+            )
+        };
+
+        self.emit(
+            "buffer:changed",
+            json!({
+                "buffer_id": id.as_u64(),
+                "version": version,
+                "is_dirty": is_dirty,
+            }),
+        )?;
+        self.emit(
+            "buffer:reverted",
+            json!({
+                "buffer_id": id.as_u64(),
+                "path": path_str,
             }),
         )?;
         Ok(version)

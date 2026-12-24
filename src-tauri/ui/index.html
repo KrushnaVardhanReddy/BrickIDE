@@ -366,6 +366,8 @@
             <button type="button" class="menu-item" x-on:click="openModal('/files/open')">Open File…</button>
             <button type="button" class="menu-item" x-on:click="save()">Save</button>
             <button type="button" class="menu-item" x-on:click="openModal('/files/save')">Save As…</button>
+            <button type="button" class="menu-item" x-on:click="if (activeBufferId) { invoke('dispatch_command', { command: 'core.close_buffer', payload: { buffer_id: activeBufferId } }); } menuOpen = null">Close Buffer</button>
+            <button type="button" class="menu-item" x-on:click="if (activeBufferId) { invoke('dispatch_command', { command: 'core.revert_buffer', payload: { buffer_id: activeBufferId } }); } menuOpen = null">Revert Buffer</button>
           </div>
         </div>
         <div class="menu" id="menu-edit">
@@ -502,6 +504,12 @@
 
     <div class="center-column">
       <section class="editor-pane">
+        <div
+          id="buffer-tabs-host"
+          hx-get="/buffers"
+          hx-trigger="load, buffer:opened from:body, buffer:active_changed from:body, buffer:closed from:body, buffer:saved from:body, workspace:file_saved from:body"
+          hx-swap="innerHTML"
+        ></div>
         <div
           id="slot-main-editor-host"
           class="main-editor-slots"

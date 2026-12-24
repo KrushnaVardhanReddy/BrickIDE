@@ -25,13 +25,13 @@ are queued below, one Spec-TDD-LocalAIReview loop each, in this order.
 | --- | --- | --- | --- |
 | `003-file-menu-and-workspace-io` | Shell File menu + workspace open/save | 2A | File/Edit/View menu bar; explorer clicks open files; buffers persist to disk |
 | `004-buffer-tabs-close` | Multi-buffer tabs, close, revert | 2A | Tab strip over the editor; open several files; close/revert buffers |
-| `005-command-palette-keybindings` | Core command palette + keybindings | 2A | Ctrl+P palette listing all bus commands; Ctrl+S/O dispatch core commands |
+| `005-command-palette-keybindings` | Core command palette, quick file open, + keybindings | 2A | Ctrl+P palette listing bus commands & workspace files; Ctrl+S/O/B/` dispatch core commands |
 | `006-streaming-sidecars-async-commands` | Sidecar notifications + async command completion | 2B | Sidecars can push events; long commands return progress/results without blocking the bus |
 | `007-brick-contract-hardening` | Fragment sanitization, CSP, manifest versioning/themes | 2B | Brick HTML passes an allowlist; CSP drops unsafe-eval/inline; `brick.toml` carries `sdk` + `[theme]` contract |
 | `008-editor-island-brick` | Official editor island brick (CodeMirror) | 2C | Real code editor in `MainEditor` as a swappable Tier 1 island brick |
 | `009-workspace-lifecycle` | Workspace watcher + `core.set_workspace` | 2C | Open/change folder at runtime; `workspace:file_changed` refreshes explorer/git bricks |
 | `010-search-and-replace` | Buffer + workspace search and replace | 2C | Ctrl+F buffer find/replace; find-in-files via the `@official/search` brick with click-through to matches |
-| `011-polish-release-window` | Dirty-close guards, session restore, `disabled_bricks` + `--safe-mode`, CI, polish, QA window | 2C | No silent data loss; workspace/buffers/disabled-bricks restored on launch; `--safe-mode`/`--no-bricks` boots clean; green CI + release mechanics executed |
+| `011-polish-release-window` | Dirty-close guards, session/`settings.json` restore, `disabled_bricks` + `--safe-mode`, CI, polish, QA window | 2C | No silent data loss; workspace/buffers/settings/disabled-bricks restored on launch; `--safe-mode`/`--no-bricks` boots clean; green CI + release mechanics executed |
 
 Rationale for the order: 003–005 complete the shell so the app feels like an editor
 before anything else is built on top; 006 unblocks real terminal/LSP/AI bricks;

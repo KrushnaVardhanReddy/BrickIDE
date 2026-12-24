@@ -24,6 +24,9 @@ pub fn configure_builder<R: Runtime>(builder: Builder<R>, state: AppState) -> Bu
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_active_buffer,
+            commands::list_buffers,
+            commands::close_buffer,
+            commands::revert_buffer,
             commands::create_buffer,
             commands::set_buffer_content,
             commands::apply_buffer_edit,

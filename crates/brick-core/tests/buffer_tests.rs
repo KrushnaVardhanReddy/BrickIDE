@@ -176,3 +176,98 @@ fn line_column_mapping_handles_lf_crlf_and_multibyte_chars() {
         Err(BrickError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn buffer_manager_list_returns_snapshots_ordered_by_id() {
+    let mgr = BufferManager::new();
+    let id1 = mgr.create_untitled("first").unwrap();
+    let id2 = mgr.create_untitled("second").unwrap();
+    let id3 = mgr.create_untitled("third").unwrap();
+    mgr.apply_edit(
+        id2,
+        TextEdit::Insert {
+            offset: 6,
+            text: "!".into(),
+        },
+    )
+    .unwrap();
+
+    let list = mgr.list();
+    let ids: Vec<BufferId> = list.iter().map(|s| s.id).collect();
+    assert_eq!(ids, vec![id1, id2, id3]);
+    assert_eq!(list[0].content, "first");
+    assert!(!list[0].is_dirty);
+    assert_eq!(list[1].content, "second!");
+    assert!(list[1].is_dirty);
+    assert_eq!(list[2].content, "third");
+}
+
+#[test]
+fn buffer_manager_revert_reloads_disk_as_single_undoable_edit_and_resets_dirty() {
+    let dir = std::env::temp_dir().join(format!("brickide-revert-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("sample.txt");
+    std::fs::write(&file_path, "on-disk").unwrap();
+
+    let bus = Arc::new(EventCommandBus::new());
+    let events: Arc<Mutex<Vec<BrickEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_clone = Arc::clone(&events);
+    bus.subscribe(
+        "test-listener",
+        "buffer:*",
+        Arc::new(move |ev| {
+            events_clone.lock().unwrap().push(ev.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+
+    let mgr = BufferManager::with_bus(Arc::clone(&bus));
+    let id = mgr.open_file(&file_path).unwrap();
+
+    // Edit in memory
+    mgr.apply_edit(
+        id,
+        TextEdit::Insert {
+            offset: 7,
+            text: " edited".into(),
+        },
+    )
+    .unwrap();
+    assert!(mgr.get(id).unwrap().is_dirty);
+
+    // Revert should re-read from disk, reset dirty, bump version, and emit buffer:changed + buffer:reverted
+    let v_reverted = mgr.revert(id).unwrap();
+    let snap = mgr.get(id).unwrap();
+    assert_eq!(snap.content, "on-disk");
+    assert!(!snap.is_dirty);
+    assert_eq!(snap.version, v_reverted);
+    assert!(v_reverted > 2);
+
+    // Undo should restore the edited state
+    assert!(mgr.undo(id).unwrap());
+    assert_eq!(mgr.get(id).unwrap().content, "on-disk edited");
+
+    {
+        let recorded = events.lock().unwrap();
+        let reverted_ev = recorded
+            .iter()
+            .find(|e| e.topic == "buffer:reverted")
+            .expect("expected buffer:reverted event");
+        assert_eq!(reverted_ev.payload["buffer_id"], id.as_u64());
+        assert_eq!(
+            reverted_ev.payload["path"],
+            file_path.to_string_lossy().as_ref()
+        );
+    }
+
+    // Revert on untitled buffer must error with InvalidInput
+    let untitled = mgr.create_untitled("scratch").unwrap();
+    assert!(matches!(
+        mgr.revert(untitled),
+        Err(BrickError::InvalidInput(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
