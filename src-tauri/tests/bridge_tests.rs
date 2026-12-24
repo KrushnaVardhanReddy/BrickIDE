@@ -320,6 +320,12 @@ fn dispatch_command_and_htmx_bridge_return_expected_fragments() {
         .unwrap();
     assert!(cmd_html.contains("id=\"slot-left-sidebar\""));
 
+    let async_html = state
+        .handle_htmx_request("POST", "/commands-async/test.echo")
+        .unwrap();
+    assert!(async_html.contains("data-request-id=\""));
+    assert!(async_html.contains("data-command=\"test.echo\""));
+
     let events_html = state.handle_htmx_request("GET", "/events").unwrap();
     assert!(events_html.contains("id=\"event-feed-list\""));
     assert!(events_html.contains("buffer:changed"));

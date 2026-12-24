@@ -191,3 +191,113 @@ fn registered_commands_returns_sorted_unique_owners_across_unload_cycles() {
         ]
     );
 }
+
+#[test]
+fn dispatch_command_async_publishes_accepted_progress_completed_and_dedupes() {
+    let bus = EventCommandBus::new();
+    bus.register_command(
+        "@test/worker",
+        "worker.run",
+        Arc::new(|_cmd, _payload| Ok(json!({ "started": true }))),
+    )
+    .unwrap();
+
+    // Unregistered command fails synchronously
+    let missing = bus.dispatch_command_async("missing.cmd", json!({}));
+    assert!(matches!(missing, Err(BrickError::NotFound(_))));
+
+    let events: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_c = Arc::clone(&events);
+    bus.subscribe(
+        "watch",
+        "command:*",
+        Arc::new(move |ev| {
+            events_c
+                .lock()
+                .unwrap()
+                .push((ev.topic.clone(), ev.payload.clone()));
+            Ok(())
+        }),
+    )
+    .unwrap();
+
+    let req_id = bus.dispatch_command_async("worker.run", json!({ "x": 1 })).unwrap();
+    assert!(req_id > 0);
+    assert_eq!(bus.pending_async_count(), 1);
+
+    // Progress
+    bus.publish(
+        "@test/worker",
+        "command:progress",
+        json!({ "request_id": req_id, "stage": "running", "percent": 50 }),
+    )
+    .unwrap();
+
+    // Completed
+    bus.publish(
+        "@test/worker",
+        "command:completed",
+        json!({ "request_id": req_id, "ok": true, "value": { "done": 1 } }),
+    )
+    .unwrap();
+    assert_eq!(bus.pending_async_count(), 0);
+
+    // Duplicate completed is ignored (idempotent close)
+    bus.publish(
+        "@test/worker",
+        "command:completed",
+        json!({ "request_id": req_id, "ok": true, "value": { "done": 2 } }),
+    )
+    .unwrap();
+
+    let evs = events.lock().unwrap();
+    assert_eq!(evs.len(), 3);
+    assert_eq!(evs[0].0, "command:accepted");
+    assert_eq!(evs[0].1["request_id"], json!(req_id));
+    assert_eq!(evs[0].1["command"], json!("worker.run"));
+    assert_eq!(evs[1].0, "command:progress");
+    assert_eq!(evs[1].1["stage"], json!("running"));
+    assert_eq!(evs[2].0, "command:completed");
+    assert_eq!(evs[2].1["ok"], json!(true));
+    assert_eq!(evs[2].1["value"]["done"], json!(1));
+}
+
+#[test]
+fn dispatch_command_async_expires_stale_requests_with_timeout() {
+    let bus = EventCommandBus::new();
+    bus.register_command(
+        "@test/worker",
+        "worker.slow",
+        Arc::new(|_cmd, _payload| Ok(json!({}))),
+    )
+    .unwrap();
+
+    let events: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_c = Arc::clone(&events);
+    bus.subscribe(
+        "watch",
+        "command:completed",
+        Arc::new(move |ev| {
+            events_c
+                .lock()
+                .unwrap()
+                .push((ev.topic.clone(), ev.payload.clone()));
+            Ok(())
+        }),
+    )
+    .unwrap();
+
+    let req_id = bus.dispatch_command_async("worker.slow", json!({})).unwrap();
+    assert_eq!(bus.pending_async_count(), 1);
+
+    // Expire with 0s max_age for deterministic testing
+    let expired = bus.expire_pending_async(std::time::Duration::from_secs(0));
+    assert_eq!(expired, 1);
+    assert_eq!(bus.pending_async_count(), 0);
+
+    let evs = events.lock().unwrap();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].1["request_id"], json!(req_id));
+    assert_eq!(evs[0].1["ok"], json!(false));
+    assert_eq!(evs[0].1["error"], json!("timeout"));
+}

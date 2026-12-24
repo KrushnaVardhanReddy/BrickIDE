@@ -857,6 +857,18 @@ impl AppState {
             if clean_path == "/palette/close" {
                 return Ok(String::new());
             }
+            if let Some(command) = clean_path.strip_prefix("/commands-async/") {
+                let req_id = self
+                    .inner
+                    .host
+                    .bus()
+                    .dispatch_command_async(command, payload)
+                    .map_err(|err| err.to_string())?;
+                let escaped_cmd = escape_html(command);
+                return Ok(format!(
+                    "<div class=\"command-accepted\" data-request-id=\"{req_id}\" data-command=\"{escaped_cmd}\">Accepted {escaped_cmd} (#{req_id})</div>"
+                ));
+            }
             if let Some(command) = clean_path.strip_prefix("/commands/") {
                 let from_palette =
                     payload.get("_source").and_then(|v| v.as_str()) == Some("palette");

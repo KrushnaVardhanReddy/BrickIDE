@@ -755,16 +755,80 @@ fn spawn_stdout_reader(cfg: StdoutReaderConfig) {
     let bus = cfg.bus;
     let scoped_ctx = cfg.scoped_ctx;
     let on_unexpected_exit = cfg.on_unexpected_exit;
+
+    const MAX_NOTIFICATION_QUEUE: usize = 1024;
+    type NotificationQueue =
+        Arc<(Mutex<(std::collections::VecDeque<Value>, bool)>, std::sync::Condvar)>;
+    let notif_queue: NotificationQueue =
+        Arc::new((Mutex::new((std::collections::VecDeque::new(), false)), std::sync::Condvar::new()));
+
+    let notif_queue_worker = Arc::clone(&notif_queue);
+    let brick_id_worker = brick_id.clone();
+    let host_worker = host.clone();
+    let bus_worker = bus.clone();
+    let scoped_worker = Arc::clone(&scoped_ctx);
+    let _ = thread::Builder::new()
+        .name(format!("sidecar-notif-{brick_id}"))
+        .spawn(move || {
+            let (lock, cvar) = &*notif_queue_worker;
+            loop {
+                let msg = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    while guard.0.is_empty() && !guard.1 {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if let Some(m) = guard.0.pop_front() {
+                        m
+                    } else if guard.1 {
+                        break;
+                    } else {
+                        continue;
+                    }
+                };
+                handle_sidecar_notification(
+                    &brick_id_worker,
+                    msg,
+                    host_worker.as_ref(),
+                    bus_worker.as_ref(),
+                    &scoped_worker,
+                );
+            }
+        });
+
     let _ = thread::Builder::new()
         .name(format!("sidecar-stdout-{brick_id}"))
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut buf = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
+                        let line = match std::str::from_utf8(&buf) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                if !shutting_down.load(Ordering::SeqCst) {
+                                    if let Some(bus) = bus.as_ref().and_then(Weak::upgrade) {
+                                        let _ = bus.publish(
+                                            "core",
+                                            "brick:error",
+                                            json!({
+                                                "brick_id": brick_id,
+                                                "error": format!("non-UTF-8 line from sidecar: {err}"),
+                                            }),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        };
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -789,19 +853,45 @@ fn spawn_stdout_reader(cfg: StdoutReaderConfig) {
                         };
 
                         if msg.get("method").and_then(|v| v.as_str()).is_some() {
-                            let brick_id_c = brick_id.clone();
-                            let stdin_tx_c = stdin_tx.clone();
-                            let host_c = host.clone();
-                            let scoped_c = Arc::clone(&scoped_ctx);
-                            thread::spawn(move || {
-                                handle_sidecar_request(
-                                    &brick_id_c,
-                                    msg,
-                                    &stdin_tx_c,
-                                    host_c.as_ref(),
-                                    &scoped_c,
-                                );
-                            });
+                            let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+                            if has_id {
+                                let brick_id_c = brick_id.clone();
+                                let stdin_tx_c = stdin_tx.clone();
+                                let host_c = host.clone();
+                                let scoped_c = Arc::clone(&scoped_ctx);
+                                thread::spawn(move || {
+                                    handle_sidecar_request(
+                                        &brick_id_c,
+                                        msg,
+                                        &stdin_tx_c,
+                                        host_c.as_ref(),
+                                        &scoped_c,
+                                    );
+                                });
+                            } else {
+                                let (lock, cvar) = &*notif_queue;
+                                let mut overflowed = false;
+                                if let Ok(mut guard) = lock.lock() {
+                                    if guard.0.len() >= MAX_NOTIFICATION_QUEUE {
+                                        guard.0.pop_front();
+                                        overflowed = true;
+                                    }
+                                    guard.0.push_back(msg);
+                                    cvar.notify_one();
+                                }
+                                if overflowed {
+                                    if let Some(bus) = bus.as_ref().and_then(Weak::upgrade) {
+                                        let _ = bus.publish(
+                                            "core",
+                                            "brick:error",
+                                            json!({
+                                                "brick_id": brick_id,
+                                                "error": "sidecar notification queue overflow (1024); dropped oldest",
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
                         } else if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
                             let resp_tx = pending
                                 .lock()
@@ -813,6 +903,14 @@ fn spawn_stdout_reader(cfg: StdoutReaderConfig) {
                             }
                         }
                     }
+                }
+            }
+
+            {
+                let (lock, cvar) = &*notif_queue;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.1 = true;
+                    cvar.notify_one();
                 }
             }
 
@@ -850,6 +948,77 @@ fn parse_jsonrpc_response(msg: &Value) -> Result<Value, BrickError> {
     Err(BrickError::Internal(
         "malformed JSON-RPC response missing 'result' and 'error'".into(),
     ))
+}
+
+fn handle_sidecar_notification(
+    brick_id: &str,
+    msg: Value,
+    host: Option<&Weak<BrickHost>>,
+    bus: Option<&Weak<crate::bus::EventCommandBus>>,
+    scoped_ctx: &Arc<ScopedCtxState>,
+) {
+    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    match method {
+        "brick/event" => {
+            let Some(topic) = params.get("topic").and_then(|v| v.as_str()) else {
+                if let Some(bus) = bus.and_then(Weak::upgrade) {
+                    let _ = bus.publish(
+                        "core",
+                        "brick:error",
+                        json!({
+                            "brick_id": brick_id,
+                            "error": "brick/event notification missing 'topic'",
+                        }),
+                    );
+                }
+                return;
+            };
+            let payload = params.get("payload").cloned().unwrap_or(Value::Null);
+            let res = resolve_context(brick_id, host, scoped_ctx)
+                .and_then(|ctx| ctx.as_ctx().emit_event(topic, payload));
+            if let Err(err) = res {
+                if let Some(bus) = bus.and_then(Weak::upgrade) {
+                    let _ = bus.publish(
+                        "core",
+                        "brick:error",
+                        json!({
+                            "brick_id": brick_id,
+                            "error": err.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+        "brick/log" => {
+            let message = params
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Some(bus) = bus.and_then(Weak::upgrade) {
+                let _ = bus.publish(
+                    brick_id,
+                    "brick:log",
+                    json!({
+                        "brick_id": brick_id,
+                        "message": message,
+                    }),
+                );
+            }
+        }
+        other => {
+            if let Some(bus) = bus.and_then(Weak::upgrade) {
+                let _ = bus.publish(
+                    "core",
+                    "brick:error",
+                    json!({
+                        "brick_id": brick_id,
+                        "error": format!("unknown sidecar notification method '{other}'"),
+                    }),
+                );
+            }
+        }
+    }
 }
 
 fn resolve_context(
@@ -939,6 +1108,16 @@ fn dispatch_host_method(
             let payload = params.get("payload").cloned().unwrap_or(Value::Null);
             ctx.dispatch_command(command, payload)
                 .map_err(|e| map_brick_error(&e))
+        }
+        "command/progress" => {
+            ctx.emit_event("command:progress", params)
+                .map_err(|e| map_brick_error(&e))?;
+            Ok(Value::Null)
+        }
+        "command/complete" => {
+            ctx.emit_event("command:completed", params)
+                .map_err(|e| map_brick_error(&e))?;
+            Ok(Value::Null)
         }
         "buffer/read_active" => {
             let snap = ctx.read_active_buffer().map_err(|e| map_brick_error(&e))?;

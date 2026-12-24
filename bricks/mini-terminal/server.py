@@ -161,9 +161,17 @@ def render_html(slot):
         "</form>"
     )
 
+    stream_box = (
+        '<pre id="mini-terminal-stream" data-subscribe="terminal:output" '
+        'style="margin:0.35rem 0;padding:0.4rem;background:rgba(0,0,0,0.2);border-radius:4px;max-height:7rem;overflow:auto;"></pre>'
+        "<script>(function(){var el=document.getElementById('mini-terminal-stream');"
+        "if(el&&!el.dataset.wired){el.dataset.wired='1';document.body.addEventListener('terminal:output',function(e){"
+        "var c=(e.detail&&e.detail.chunk)||'';if(c)el.textContent+=c;});}})();</script>"
+    )
+
     return (
         '<section class="brick-panel" data-brick-tier="sidecar">'
-        f"{header}{log_html}{form_html}"
+        f"{header}{log_html}{stream_box}{form_html}"
         "</section>"
     )
 
@@ -181,6 +189,7 @@ def handle_request(req):
             call_host("bus/subscribe", {"topic_pattern": "workspace:*"})
             call_host("bus/register_command", {"command": "mini_terminal.exec"})
             call_host("bus/register_command", {"command": "mini_terminal.clear"})
+            call_host("bus/register_command", {"command": "terminal.run"})
             result = {"protocol_version": "2.0"}
         elif method == "brick/on_event":
             event = params.get("event") or {}
@@ -206,6 +215,36 @@ def handle_request(req):
                     })
                     return
                 result = exec_command(raw_cmd.strip())
+            elif cmd == "terminal.run":
+                raw_cmd = payload.get("command")
+                if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                    send_json({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "terminal.run requires non-empty 'command'"},
+                    })
+                    return
+                async_req_id = payload.get("request_id", 0)
+                cmd_str = raw_cmd.strip()
+                def _run_async():
+                    res = exec_command(cmd_str)
+                    out = res.get("stdout", "") or res.get("stderr", "")
+                    if out:
+                        send_json({
+                            "jsonrpc": "2.0",
+                            "method": "brick/event",
+                            "params": {
+                                "topic": "terminal:output",
+                                "payload": {"chunk": out},
+                            },
+                        })
+                    call_host("command/complete", {
+                        "request_id": async_req_id,
+                        "ok": True,
+                        "value": res,
+                    })
+                threading.Thread(target=_run_async, daemon=True).start()
+                result = {"accepted": True}
             elif cmd == "mini_terminal.clear":
                 with state_lock:
                     history.clear()

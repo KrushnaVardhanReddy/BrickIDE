@@ -65,13 +65,20 @@ struct CommandEntry {
     internal: bool,
 }
 
+/// Default maximum number of pending async commands.
+pub const MAX_PENDING_ASYNC: usize = 1024;
+/// Default timeout for pending async commands (60 seconds).
+pub const DEFAULT_ASYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Decoupled pub/sub Event and Command Bus shared between `brick-core` and Bricks.
 pub struct EventCommandBus {
     max_depth: usize,
     next_sequence: AtomicU64,
     next_sub_id: AtomicU64,
+    next_async_id: AtomicU64,
     subscriptions: RwLock<Vec<SubscriptionEntry>>,
     commands: RwLock<HashMap<String, CommandEntry>>,
+    pending_async: std::sync::Mutex<HashMap<u64, std::time::Instant>>,
 }
 
 impl Default for EventCommandBus {
@@ -92,8 +99,10 @@ impl EventCommandBus {
             max_depth: max_depth.max(1),
             next_sequence: AtomicU64::new(1),
             next_sub_id: AtomicU64::new(1),
+            next_async_id: AtomicU64::new(1),
             subscriptions: RwLock::new(Vec::new()),
             commands: RwLock::new(HashMap::new()),
+            pending_async: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -168,6 +177,20 @@ impl EventCommandBus {
             return Err(BrickError::InvalidInput(
                 "event topic must not be empty".to_string(),
             ));
+        }
+
+        if topic == "command:completed" {
+            if let Some(req_id) = payload.get("request_id").and_then(|v| v.as_u64()) {
+                let was_pending = self
+                    .pending_async
+                    .lock()
+                    .expect("pending_async lock poisoned")
+                    .remove(&req_id)
+                    .is_some();
+                if !was_pending {
+                    return Ok(0);
+                }
+            }
         }
 
         let _guard = DepthGuard::enter(self.max_depth)?;
@@ -277,6 +300,92 @@ impl EventCommandBus {
         .ok_or_else(|| BrickError::NotFound(format!("command '{command}' not registered")))?;
 
         (entry.callback)(command, payload)
+    }
+
+    /// Dispatches a registered command asynchronously, returning a `request_id` immediately
+    /// and publishing `command:accepted { "request_id", "command" }`.
+    pub fn dispatch_command_async(
+        &self,
+        command: &str,
+        mut payload: serde_json::Value,
+    ) -> Result<u64, BrickError> {
+        let entry = {
+            let cmds = self.commands.read().expect("commands lock poisoned");
+            cmds.get(command).cloned()
+        }
+        .ok_or_else(|| BrickError::NotFound(format!("command '{command}' not registered")))?;
+
+        self.expire_pending_async(DEFAULT_ASYNC_TIMEOUT);
+
+        let req_id = self.next_async_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pending = self
+                .pending_async
+                .lock()
+                .expect("pending_async lock poisoned");
+            if pending.len() >= MAX_PENDING_ASYNC {
+                return Err(BrickError::Internal(format!(
+                    "pending async command limit ({MAX_PENDING_ASYNC}) reached"
+                )));
+            }
+            pending.insert(req_id, std::time::Instant::now());
+        }
+
+        self.publish(
+            "core",
+            "command:accepted",
+            serde_json::json!({
+                "request_id": req_id,
+                "command": command,
+            }),
+        )?;
+
+        if let Some(obj) = payload.as_object_mut() {
+            obj.entry("request_id")
+                .or_insert_with(|| serde_json::json!(req_id));
+        }
+        let _ = (entry.callback)(command, payload)?;
+
+        Ok(req_id)
+    }
+
+    /// Returns the number of currently pending async commands.
+    pub fn pending_async_count(&self) -> usize {
+        self.pending_async
+            .lock()
+            .expect("pending_async lock poisoned")
+            .len()
+    }
+
+    /// Expires pending async commands older than `max_age`, publishing `command:completed`
+    /// with `ok: false, error: "timeout"` for each.
+    pub fn expire_pending_async(&self, max_age: std::time::Duration) -> usize {
+        let now = std::time::Instant::now();
+        let expired_ids: Vec<u64> = {
+            let pending = self
+                .pending_async
+                .lock()
+                .expect("pending_async lock poisoned");
+            pending
+                .iter()
+                .filter(|(_, started)| now.duration_since(**started) >= max_age)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+
+        let count = expired_ids.len();
+        for req_id in expired_ids {
+            let _ = self.publish(
+                "core",
+                "command:completed",
+                serde_json::json!({
+                    "request_id": req_id,
+                    "ok": false,
+                    "error": "timeout",
+                }),
+            );
+        }
+        count
     }
 
     /// Removes all subscriptions and registered commands owned by `brick_id`.

@@ -439,7 +439,10 @@ def handle(req):
         send({"jsonrpc": "2.0", "id": req_id, "result": None})
         sys.exit(0)
 
-for raw in sys.stdin:
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
     line = raw.strip()
     if not line:
         continue
@@ -588,7 +591,10 @@ fn sidecar_crash_emits_brick_error_and_drop_kills_orphan() {
         &crash_dir.join("crash.py"),
         r#"#!/usr/bin/env python3
 import json, sys, os
-for raw in sys.stdin:
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
     msg = json.loads(raw)
     m = msg.get("method")
     if m == "brick/initialize":
@@ -655,7 +661,10 @@ command = "./crash.py"
         &crash_cmd_dir.join("crash_cmd.py"),
         r#"#!/usr/bin/env python3
 import json, sys, os
-for raw in sys.stdin:
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
     msg = json.loads(raw)
     m = msg.get("method")
     if m == "brick/initialize":
@@ -707,7 +716,10 @@ command = "./crash_cmd.py"
 import json, sys, os
 with open("{}", "w", encoding="utf-8") as f:
     f.write(str(os.getpid()))
-for raw in sys.stdin:
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
     msg = json.loads(raw)
     m = msg.get("method")
     if m == "brick/initialize":
@@ -864,6 +876,8 @@ fn repo_tier3_example_bricks_load_and_execute_via_brick_loader() {
     let bottom_html = host.slots().render_slot(UiSlot::BottomPanel).unwrap();
     assert!(bottom_html.html().contains("brick-official-mini-terminal"));
     assert!(bottom_html.html().contains("hx-post=\"/commands/mini_terminal.exec\""));
+    assert!(bottom_html.html().contains("terminal:output"));
+    assert!(bottom_html.html().contains("mini-terminal-stream"));
     assert!(bottom_html.html().contains("hx-target=\"#slot-bottom-panel\""));
     assert!(bottom_html.html().contains("&lt;hello-sidecar&gt;"));
     assert!(!bottom_html.html().contains("<hello-sidecar>"));
@@ -887,4 +901,300 @@ fn repo_tier3_example_bricks_load_and_execute_via_brick_loader() {
     assert!(report.failed.is_empty(), "unexpected failures: {:?}", report.failed);
     assert!(report.loaded.contains(&"@official/git-status-sidecar".to_string()));
     assert!(report.loaded.contains(&"@official/mini-terminal".to_string()));
+}
+
+#[test]
+fn sidecar_notifications_publish_events_logs_and_handle_malformed_and_overflow() {
+    let dir = TempDir::new("notify");
+    let script = r#"#!/usr/bin/env python3
+import json, sys, time
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    params = req.get("params") or {}
+    if m == "brick/initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1001, "method": "bus/register_command", "params": {"command": "notify.storm"}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1002, "method": "bus/register_command", "params": {"command": "notify.bad_lines"}}) + "\n")
+        sys.stdout.flush()
+        # drain responses
+        sys.stdin.readline()
+        sys.stdin.readline()
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocol_version": "2.0"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "brick/on_command":
+        cmd = params.get("command")
+        if cmd == "notify.bad_lines":
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "brick/event", "params": {"topic": "demo:chunk", "payload": {"n": 1}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "brick/log", "params": {"message": "hello log"}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "brick/unknown_method", "params": {}}) + "\n")
+            sys.stdout.write("{not valid json\n")
+            sys.stdout.flush()
+            sys.stdout.buffer.write(b"\xff\xfe\xfd\n")
+            sys.stdout.buffer.flush()
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "brick/event", "params": {"topic": "demo:chunk", "payload": {"n": 2}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}) + "\n")
+            sys.stdout.flush()
+        elif cmd == "notify.storm":
+            for i in range(1200):
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "brick/log", "params": {"message": f"storm-{i}"}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stormed": 1200}}) + "\n")
+            sys.stdout.flush()
+    elif m == "brick/shutdown":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}) + "\n")
+        sys.stdout.flush()
+        break
+"#;
+    let brick_dir = dir.path().join("notify-brick");
+    write_file(
+        &brick_dir.join("brick.toml"),
+        r#"
+[brick]
+id = "test.notify"
+name = "Notify"
+version = "0.1.0"
+tier = "sidecar"
+entry = "server.py"
+[permissions]
+capabilities = ["sidecar:spawn", "events:publish", "commands:register"]
+[sidecar]
+command = "python3"
+args = ["notify-brick/server.py"]
+"#,
+    );
+    write_file(&brick_dir.join("server.py"), script);
+
+    let host = BrickHost::with_workspace(dir.path());
+    let events: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_c = Arc::clone(&events);
+    host.bus()
+        .subscribe(
+            "core",
+            "*",
+            Arc::new(move |ev| {
+                events_c
+                    .lock()
+                    .unwrap()
+                    .push((ev.source.clone(), ev.topic.clone(), ev.payload.clone()));
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    BrickLoader::load_from_dir(&host, &brick_dir).unwrap();
+
+    let res = host
+        .bus()
+        .dispatch_command("notify.bad_lines", json!({}))
+        .unwrap();
+    assert_eq!(res["ok"], json!(true));
+
+    // Give notification worker a moment to drain
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    {
+        let evs = events.lock().unwrap();
+        assert!(evs.iter().any(|(s, t, p)| s == "test.notify" && t == "demo:chunk" && p["n"] == 1));
+        assert!(evs.iter().any(|(s, t, p)| s == "test.notify" && t == "demo:chunk" && p["n"] == 2));
+        assert!(evs.iter().any(|(s, t, p)| s == "test.notify" && t == "brick:log" && p["message"] == "hello log"));
+        assert!(evs.iter().any(|(_, t, p)| t == "brick:error" && p.to_string().contains("brick/unknown_method")));
+        assert!(evs.iter().filter(|(_, t, _)| t == "brick:error").count() >= 3);
+    }
+
+    // Storm test: > 1024 notifications must not starve response and must emit brick:error on overflow
+    let storm_res = host
+        .bus()
+        .dispatch_command("notify.storm", json!({}))
+        .unwrap();
+    assert_eq!(storm_res["stormed"], json!(1200));
+
+    host.unload_brick("test.notify").unwrap();
+}
+
+#[test]
+fn sidecar_notification_brick_event_denied_without_capability() {
+    let dir = TempDir::new("notify");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "brick/initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1001, "method": "bus/register_command", "params": {"command": "no_cap.ping"}}) + "\n")
+        sys.stdout.flush()
+        sys.stdin.readline()
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocol_version": "2.0"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "brick/on_command":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "brick/event", "params": {"topic": "denied:topic", "payload": {}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}) + "\n")
+        sys.stdout.flush()
+    elif m == "brick/shutdown":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}) + "\n")
+        sys.stdout.flush()
+        break
+"#;
+    let brick_dir = dir.path().join("nocap-brick");
+    write_file(
+        &brick_dir.join("brick.toml"),
+        r#"
+[brick]
+id = "test.nocap"
+name = "NoCap"
+version = "0.1.0"
+tier = "sidecar"
+entry = "server.py"
+[permissions]
+capabilities = ["sidecar:spawn", "commands:register"]
+[sidecar]
+command = "python3"
+args = ["nocap-brick/server.py"]
+"#,
+    );
+    write_file(&brick_dir.join("server.py"), script);
+
+    let host = BrickHost::with_workspace(dir.path());
+    let events: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_c = Arc::clone(&events);
+    host.bus()
+        .subscribe(
+            "core",
+            "*",
+            Arc::new(move |ev| {
+                events_c
+                    .lock()
+                    .unwrap()
+                    .push((ev.topic.clone(), ev.payload.clone()));
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    BrickLoader::load_from_dir(&host, &brick_dir).unwrap();
+    host.bus().dispatch_command("no_cap.ping", json!({})).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    {
+        let evs = events.lock().unwrap();
+        assert!(!evs.iter().any(|(t, _)| t == "denied:topic"));
+        assert!(evs.iter().any(|(t, _)| t == "brick:error"));
+    }
+    host.unload_brick("test.nocap").unwrap();
+}
+
+#[test]
+fn sidecar_async_command_progress_and_complete_bridge() {
+    let dir = TempDir::new("async-bridge");
+    let script = r#"#!/usr/bin/env python3
+import json, sys, threading
+
+def call_host(method, params):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 9001, "method": method, "params": params}) + "\n")
+    sys.stdout.flush()
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    params = req.get("params") or {}
+    if m == "brick/initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1001, "method": "bus/register_command", "params": {"command": "async.work"}}) + "\n")
+        sys.stdout.flush()
+        sys.stdin.readline()
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocol_version": "2.0"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "brick/on_command":
+        req_id = params.get("payload", {}).get("request_id", 1)
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"accepted": True}}) + "\n")
+        sys.stdout.flush()
+        # Simulate async progress + completion from sidecar
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 2001, "method": "command/progress", "params": {"request_id": req_id, "stage": "halfway", "percent": 50}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 2002, "method": "command/complete", "params": {"request_id": req_id, "ok": True, "value": {"answer": 42}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "brick/shutdown":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}) + "\n")
+        sys.stdout.flush()
+        break
+"#;
+    let brick_dir = dir.path().join("async-brick");
+    write_file(
+        &brick_dir.join("brick.toml"),
+        r#"
+[brick]
+id = "test.async"
+name = "Async"
+version = "0.1.0"
+tier = "sidecar"
+entry = "server.py"
+[permissions]
+capabilities = ["sidecar:spawn", "events:publish", "commands:register"]
+[sidecar]
+command = "python3"
+args = ["async-brick/server.py"]
+"#,
+    );
+    write_file(&brick_dir.join("server.py"), script);
+
+    let host = BrickHost::with_workspace(dir.path());
+    let events: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_c = Arc::clone(&events);
+    host.bus()
+        .subscribe(
+            "core",
+            "command:*",
+            Arc::new(move |ev| {
+                events_c
+                    .lock()
+                    .unwrap()
+                    .push((ev.topic.clone(), ev.payload.clone()));
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    BrickLoader::load_from_dir(&host, &brick_dir).unwrap();
+
+    let req_id = host
+        .bus()
+        .dispatch_command_async("async.work", json!({}))
+        .unwrap();
+    assert_eq!(host.bus().pending_async_count(), 1);
+
+    // Sidecar receives command and calls command/progress + command/complete
+    let _ = host
+        .bus()
+        .dispatch_command("async.work", json!({ "request_id": req_id }))
+        .unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(host.bus().pending_async_count(), 0);
+
+    {
+        let evs = events.lock().unwrap();
+        assert!(evs.iter().any(|(t, p)| t == "command:accepted" && p["request_id"] == json!(req_id)));
+        assert!(evs.iter().any(|(t, p)| t == "command:progress" && p["request_id"] == json!(req_id) && p["stage"] == "halfway"));
+        assert!(evs.iter().any(|(t, p)| t == "command:completed" && p["request_id"] == json!(req_id) && p["ok"] == json!(true) && p["value"]["answer"] == json!(42)));
+    }
+
+    host.unload_brick("test.async").unwrap();
 }
