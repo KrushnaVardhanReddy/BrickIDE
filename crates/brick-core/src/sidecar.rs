@@ -29,24 +29,8 @@ const JSONRPC_INTERNAL_ERROR: i64 = -32000;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 const JSONRPC_INVALID_PARAMS: i64 = -32602;
 
-#[derive(Clone, Copy)]
-struct ScopedCtxPtr(*const (dyn BrickContext + 'static));
-
-impl ScopedCtxPtr {
-    fn from_ref(ctx: &dyn BrickContext) -> Self {
-        let raw: *const dyn BrickContext = ctx;
-        // Safety: Only dereferenced while `ScopedCtxRef` holds `in_flight > 0`
-        // and `ScopedCtxGuard::drop` blocks until `in_flight == 0`.
-        let erased: *const (dyn BrickContext + 'static) = unsafe { std::mem::transmute(raw) };
-        Self(erased)
-    }
-}
-
-unsafe impl Send for ScopedCtxPtr {}
-unsafe impl Sync for ScopedCtxPtr {}
-
 struct ScopedCtxInner {
-    active: Option<ScopedCtxPtr>,
+    active: Option<Arc<dyn BrickContext>>,
     in_flight: usize,
 }
 
@@ -74,7 +58,7 @@ struct ScopedCtxGuard {
 impl ScopedCtxGuard {
     fn enter(state: &Arc<ScopedCtxState>, ctx: &dyn BrickContext) -> Self {
         let mut guard = state.inner.lock().expect("scoped_ctx lock poisoned");
-        guard.active = Some(ScopedCtxPtr::from_ref(ctx));
+        guard.active = ctx.clone_arc();
         Self {
             state: Arc::clone(state),
         }
@@ -97,22 +81,22 @@ impl Drop for ScopedCtxGuard {
 
 struct ScopedCtxRef {
     state: Arc<ScopedCtxState>,
-    ptr: ScopedCtxPtr,
+    ctx: Arc<dyn BrickContext>,
 }
 
 impl ScopedCtxRef {
     fn acquire(state: &Arc<ScopedCtxState>) -> Option<Self> {
         let mut guard = state.inner.lock().ok()?;
-        let ptr = guard.active?;
+        let ctx = guard.active.clone()?;
         guard.in_flight += 1;
         Some(Self {
             state: Arc::clone(state),
-            ptr,
+            ctx,
         })
     }
 
     fn as_ctx(&self) -> &dyn BrickContext {
-        unsafe { &*self.ptr.0 }
+        self.ctx.as_ref()
     }
 }
 

@@ -60,6 +60,11 @@ pub trait BrickContext: Send + Sync {
 
     /// Reads a workspace-relative UTF-8 text file (requires `fs:read`).
     fn fs_read_file(&self, rel_path: &str) -> Result<String, BrickError>;
+
+    /// Returns an owned `Arc<dyn BrickContext>` if supported by the host context.
+    fn clone_arc(&self) -> Option<std::sync::Arc<dyn BrickContext>> {
+        None
+    }
 }
 
 /// Core extension contract implemented by Bricks.

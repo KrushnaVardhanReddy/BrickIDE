@@ -126,8 +126,15 @@ impl UiSlot {
     }
 }
 
+pub const BRICK_SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const WASM_ABI_VERSION: u32 = 1;
+
 fn default_enabled() -> bool {
     true
+}
+
+fn default_wasm_abi() -> u32 {
+    WASM_ABI_VERSION
 }
 
 fn default_wasm_entry() -> String {
@@ -156,6 +163,8 @@ pub struct BrickMetadata {
     pub tier: BrickTier,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub sdk: Option<String>,
 }
 
 /// Optional UI contribution table `[ui]` inside `brick.toml`.
@@ -168,6 +177,8 @@ pub struct UiConfig {
     pub priority: i32,
     #[serde(default)]
     pub entry: Option<String>,
+    #[serde(default)]
+    pub island: bool,
 }
 
 impl UiConfig {
@@ -186,6 +197,8 @@ pub struct WasmConfig {
     pub memory_limit_bytes: u64,
     #[serde(default = "default_wasm_fuel_limit")]
     pub fuel_limit: u64,
+    #[serde(default = "default_wasm_abi")]
+    pub abi: u32,
 }
 
 impl Default for WasmConfig {
@@ -194,8 +207,19 @@ impl Default for WasmConfig {
             entry: default_wasm_entry(),
             memory_limit_bytes: default_wasm_memory_limit_bytes(),
             fuel_limit: default_wasm_fuel_limit(),
+            abi: default_wasm_abi(),
         }
     }
+}
+
+/// Optional theme declaration table `[theme]` inside `brick.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeConfig {
+    pub name: String,
+    #[serde(default)]
+    pub slot: Option<UiSlot>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
 }
 
 /// Restart policy for Tier 3 sidecar processes.
@@ -240,9 +264,15 @@ pub struct BrickManifest {
     pub wasm: Option<WasmConfig>,
     #[serde(default)]
     pub sidecar: Option<SidecarConfig>,
+    #[serde(default)]
+    pub theme: Option<ThemeConfig>,
 }
 
 impl BrickManifest {
+    /// Returns `true` if this manifest declares a `[theme]` table.
+    pub fn is_theme(&self) -> bool {
+        self.theme.is_some()
+    }
     /// Parses a `brick.toml` string and validates all manifest and permission constraints.
     pub fn from_toml(input: &str) -> Result<Self, BrickError> {
         let manifest: Self = toml::from_str(input)
@@ -258,6 +288,45 @@ impl BrickManifest {
             return Err(BrickError::InvalidManifest(
                 "brick.id must not be empty".to_string(),
             ));
+        }
+
+        match self.brick.sdk.as_deref() {
+            None => {
+                if self.brick.tier != BrickTier::Ui {
+                    return Err(BrickError::InvalidManifest(
+                        "brick.sdk is required for wasm and sidecar bricks".to_string(),
+                    ));
+                }
+            }
+            Some(req) => {
+                if !sdk_version_matches(req, BRICK_SDK_VERSION) {
+                    return Err(BrickError::InvalidManifest(format!(
+                        "brick.sdk requirement '{req}' is incompatible with host brick-sdk {BRICK_SDK_VERSION}"
+                    )));
+                }
+            }
+        }
+
+        if let Some(wasm) = &self.wasm {
+            if wasm.abi != WASM_ABI_VERSION {
+                return Err(BrickError::InvalidManifest(format!(
+                    "wasm.abi {} is unsupported (expected {WASM_ABI_VERSION})",
+                    wasm.abi
+                )));
+            }
+        }
+
+        if let Some(theme) = &self.theme {
+            if theme.name.trim().is_empty() {
+                return Err(BrickError::InvalidManifest(
+                    "theme.name must not be empty".to_string(),
+                ));
+            }
+            if theme.vars.is_empty() {
+                return Err(BrickError::InvalidManifest(
+                    "theme.vars must declare at least one CSS variable".to_string(),
+                ));
+            }
         }
         if id == "core" || id.starts_with("core:") {
             return Err(BrickError::InvalidManifest(format!(
@@ -372,5 +441,34 @@ impl BrickManifest {
             }
         }
         Ok(())
+    }
+}
+
+fn sdk_version_matches(req: &str, host: &str) -> bool {
+    let parse_ver = |s: &str| -> Option<(u64, u64, u64)> {
+        let mut parts = s.trim().split('.');
+        let maj = parts.next()?.parse().ok()?;
+        let min = parts.next().unwrap_or("0").parse().ok()?;
+        let pat = parts.next().unwrap_or("0").parse().ok()?;
+        Some((maj, min, pat))
+    };
+
+    let Some(host_v) = parse_ver(host) else {
+        return false;
+    };
+    let req = req.trim();
+    if let Some(rest) = req.strip_prefix('^') {
+        let Some(req_v) = parse_ver(rest) else {
+            return false;
+        };
+        if req_v.0 == 0 {
+            host_v.0 == 0 && host_v.1 == req_v.1 && host_v.2 >= req_v.2
+        } else {
+            host_v.0 == req_v.0 && (host_v.1, host_v.2) >= (req_v.1, req_v.2)
+        }
+    } else if let Some(rest) = req.strip_prefix(">=") {
+        parse_ver(rest).is_some_and(|req_v| host_v >= req_v)
+    } else {
+        parse_ver(req).is_some_and(|req_v| host_v == req_v)
     }
 }

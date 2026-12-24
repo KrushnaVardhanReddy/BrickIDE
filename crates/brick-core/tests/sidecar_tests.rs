@@ -265,6 +265,7 @@ id = "@test/sidecar-probe"
 name = "Sidecar Probe"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [ui]
 slot = "RightSidebar"
@@ -464,6 +465,7 @@ while True:
 id = "@test/sidecar-restricted"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [ui]
 slot = "RightSidebar"
@@ -552,6 +554,7 @@ time.sleep(30)
 id = "@test/sidecar-hang"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["sidecar:spawn"]
@@ -617,6 +620,7 @@ while True:
 id = "@test/sidecar-crash"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["sidecar:spawn", "commands:register"]
@@ -684,6 +688,7 @@ while True:
 id = "@test/sidecar-crash-cmd"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["sidecar:spawn", "commands:register"]
@@ -740,6 +745,7 @@ while True:
 id = "@test/sidecar-drop"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["sidecar:spawn"]
@@ -773,6 +779,7 @@ fn sidecar_rejects_escaped_command_path() {
 id = "@test/sidecar-escape"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["sidecar:spawn"]
@@ -961,6 +968,7 @@ id = "test.notify"
 name = "Notify"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 entry = "server.py"
 [permissions]
 capabilities = ["sidecar:spawn", "events:publish", "commands:register"]
@@ -1057,6 +1065,7 @@ id = "test.nocap"
 name = "NoCap"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 entry = "server.py"
 [permissions]
 capabilities = ["sidecar:spawn", "commands:register"]
@@ -1145,6 +1154,7 @@ id = "test.async"
 name = "Async"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 entry = "server.py"
 [permissions]
 capabilities = ["sidecar:spawn", "events:publish", "commands:register"]

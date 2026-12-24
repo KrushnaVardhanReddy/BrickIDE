@@ -581,6 +581,7 @@ capabilities = ["ui:slot"]
 id = "@community/my-sidecar"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["sidecar:spawn"]

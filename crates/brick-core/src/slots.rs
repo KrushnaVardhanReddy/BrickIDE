@@ -21,6 +21,7 @@ pub struct SlotInfo {
 struct SlotEntry {
     info: SlotInfo,
     renderer: SlotRenderer,
+    trusted: bool,
 }
 
 #[derive(Default)]
@@ -73,6 +74,30 @@ impl SlotManager {
         title: Option<String>,
         renderer: SlotRenderer,
     ) -> Result<(), BrickError> {
+        self.mount_with_trust(brick_id, slot, priority, title, renderer, false)
+    }
+
+    /// Mounts a trusted JS-island Brick into `slot` (exempt from HTML sanitization).
+    pub fn mount_trusted(
+        &self,
+        brick_id: &str,
+        slot: UiSlot,
+        priority: i32,
+        title: Option<String>,
+        renderer: SlotRenderer,
+    ) -> Result<(), BrickError> {
+        self.mount_with_trust(brick_id, slot, priority, title, renderer, true)
+    }
+
+    fn mount_with_trust(
+        &self,
+        brick_id: &str,
+        slot: UiSlot,
+        priority: i32,
+        title: Option<String>,
+        renderer: SlotRenderer,
+        trusted: bool,
+    ) -> Result<(), BrickError> {
         {
             let mut slots = self.slots.write().expect("slots lock poisoned");
             let state = slots.entry(slot).or_default();
@@ -91,6 +116,7 @@ impl SlotManager {
                     title,
                 },
                 renderer,
+                trusted,
             });
 
             sort_slot_entries(&mut state.entries);
@@ -310,19 +336,22 @@ impl SlotManager {
         slot: UiSlot,
         brick_id: &str,
     ) -> Result<Option<HtmlFragment>, BrickError> {
-        let renderer = {
+        let (renderer, trusted) = {
             let slots = self.slots.read().expect("slots lock poisoned");
             slots
                 .get(&slot)
                 .and_then(|s| s.entries.iter().find(|e| e.info.brick_id == brick_id))
-                .map(|e| Arc::clone(&e.renderer))
+                .map(|e| (Arc::clone(&e.renderer), e.trusted))
         }
         .ok_or_else(|| {
             BrickError::NotFound(format!("brick '{brick_id}' is not mounted in {slot:?}"))
         })?;
 
         match (renderer)(slot) {
-            Ok(Some(frag)) => Ok(Some(wrap_brick_fragment(brick_id, frag.html()))),
+            Ok(Some(frag)) => {
+                let clean = self.sanitize_if_needed(brick_id, slot, frag, trusted)?;
+                Ok(Some(wrap_brick_fragment(brick_id, clean.html())))
+            }
             Ok(None) => Ok(None),
             Err(err) => {
                 self.emit_render_error(brick_id, slot, &err);
@@ -333,24 +362,26 @@ impl SlotManager {
 
     /// Renders all mounted Bricks in `slot` inside `<div id="slot-<slot_name>">...</div>`.
     pub fn render_slot(&self, slot: UiSlot) -> Result<HtmlFragment, BrickError> {
-        let entries: Vec<(String, SlotRenderer)> = {
+        let entries: Vec<(String, SlotRenderer, bool)> = {
             let slots = self.slots.read().expect("slots lock poisoned");
             slots
                 .get(&slot)
                 .map(|s| {
                     s.entries
                         .iter()
-                        .map(|e| (e.info.brick_id.clone(), Arc::clone(&e.renderer)))
+                        .map(|e| (e.info.brick_id.clone(), Arc::clone(&e.renderer), e.trusted))
                         .collect()
                 })
                 .unwrap_or_default()
         };
 
         let mut body = String::new();
-        for (brick_id, renderer) in entries {
+        for (brick_id, renderer, trusted) in entries {
             match (renderer)(slot) {
                 Ok(Some(frag)) => {
-                    body.push_str(wrap_brick_fragment(&brick_id, frag.html()).html());
+                    if let Ok(clean) = self.sanitize_if_needed(&brick_id, slot, frag, trusted) {
+                        body.push_str(wrap_brick_fragment(&brick_id, clean.html()).html());
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -363,6 +394,51 @@ impl SlotManager {
             "<div id=\"slot-{}\">{body}</div>",
             slot.slot_name()
         )))
+    }
+
+    fn sanitize_if_needed(
+        &self,
+        brick_id: &str,
+        slot: UiSlot,
+        frag: HtmlFragment,
+        trusted: bool,
+    ) -> Result<HtmlFragment, BrickError> {
+        if trusted {
+            return Ok(frag);
+        }
+        match HtmlFragment::sanitize_with_report(frag) {
+            Ok((clean, removed)) => {
+                if !removed.is_empty() {
+                    if let Some(bus) = &self.bus {
+                        let _ = bus.publish(
+                            "core",
+                            "brick:sanitized",
+                            json!({
+                                "brick_id": brick_id,
+                                "slot": format!("{slot:?}"),
+                                "removed": removed,
+                            }),
+                        );
+                    }
+                }
+                Ok(clean)
+            }
+            Err(err) => {
+                if let Some(bus) = &self.bus {
+                    let _ = bus.publish(
+                        "core",
+                        "brick:sanitized",
+                        json!({
+                            "brick_id": brick_id,
+                            "slot": format!("{slot:?}"),
+                            "error": err.to_string(),
+                        }),
+                    );
+                }
+                self.emit_render_error(brick_id, slot, &err);
+                Err(err)
+            }
+        }
     }
 
     /// Emits `ui:slot_refresh` so the UI host re-renders the targeted slot or Brick.

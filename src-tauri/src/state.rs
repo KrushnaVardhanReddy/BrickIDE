@@ -1,11 +1,10 @@
 use brick_core::loader::{
-    confine_package_path, BrickLoader, BrickUserConfig, DiscoveredBrick, DiscoveryConfig,
+    BrickLoader, BrickUserConfig, DiscoveredBrick, DiscoveryConfig,
     LoadReport,
 };
 use brick_core::BrickHost;
 use brick_sdk::{
     BrickEvent, BrickManifest, BrickTier, BufferId, BufferSnapshot, TextEdit, UiSlot,
-    DEFAULT_UI_ENTRY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -206,7 +205,7 @@ impl AppState {
                 } else {
                     slot_override.or(default_slot)
                 };
-                let is_theme = is_theme_package(manifest, &item.path);
+                let is_theme = manifest.is_theme();
 
                 seen_ids.insert(id.clone());
                 summaries.push(BrickSummary {
@@ -255,7 +254,7 @@ impl AppState {
                 let slot_override = overrides.get(&id).copied();
                 let active_slot = self.inner.host.brick_slot(&id);
                 let is_theme = dir_path
-                    .map(|p| is_theme_package(&manifest, p))
+                    .map(|_| manifest.is_theme())
                     .unwrap_or(false);
                 summaries.push(BrickSummary {
                     id: id.clone(),
@@ -385,7 +384,7 @@ impl AppState {
         if !manifest.brick.enabled {
             return Err(format!("brick '{}' is disabled", manifest.brick.id));
         }
-        let is_theme = is_theme_package(&manifest, brick_dir);
+        let is_theme = manifest.is_theme();
 
         if is_theme {
             let previous_theme = self
@@ -1166,24 +1165,6 @@ style=\"flex:1;padding:0.4rem 0.55rem;background:var(--bg-base, #11111b);color:i
 
         format!(r#"<div id="brick-manager-list" class="brick-manager-list">{rows}</div>"#)
     }
-}
-
-fn is_theme_package(manifest: &BrickManifest, brick_dir: &Path) -> bool {
-    if manifest.brick.tier != BrickTier::Ui {
-        return false;
-    }
-    let entry_rel = manifest
-        .ui
-        .as_ref()
-        .and_then(|u| u.entry.as_deref())
-        .unwrap_or(DEFAULT_UI_ENTRY);
-    let Ok(entry_path) = confine_package_path(brick_dir, entry_rel) else {
-        return false;
-    };
-    let Ok(html) = fs::read_to_string(entry_path) else {
-        return false;
-    };
-    html.contains("brick-theme-vars") || html.contains("data-brick-theme")
 }
 
 fn extract_brick_id(payload: &serde_json::Value) -> Result<&str, String> {

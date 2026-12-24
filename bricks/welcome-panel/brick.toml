@@ -2,6 +2,7 @@
 id = "@official/welcome-panel"
 name = "Welcome Panel"
 version = "0.1.0"
+sdk = "^0.1"
 tier = "ui"
 enabled = true
 

@@ -6,6 +6,7 @@ use brick_sdk::wasm::{
     pack_ptr_len, unpack_ptr_len, GuestCommandResponse, GuestRenderResponse, GuestStatusResponse,
     HostErrorPayload, HostResponse,
 };
+use std::sync::Arc;
 use brick_sdk::{
     BrickContext, BrickError, BrickEvent, BrickExtension, BrickManifest, BrickTier, BufferId,
     TextEdit, UiSlot, DEFAULT_WASM_ENTRY, DEFAULT_WASM_FUEL_LIMIT,
@@ -28,26 +29,9 @@ use wasmi::{
 const MAX_REENTRANT_DRAIN: usize = 64;
 const MAX_PENDING_EVENTS: usize = 1024;
 
-#[derive(Clone, Copy)]
-struct ScopedCtxPtr(*const (dyn BrickContext + 'static));
-
-impl ScopedCtxPtr {
-    fn from_ref(ctx: &dyn BrickContext) -> Self {
-        let raw: *const dyn BrickContext = ctx;
-        // Safety: Only valid while `StateCtxGuard` holds the mutex and the outer `&dyn BrickContext` frame is active.
-        let erased: *const (dyn BrickContext + 'static) = unsafe { std::mem::transmute(raw) };
-        Self(erased)
-    }
-}
-
-// Safety: Only dereferenced synchronously by the thread currently holding `WasmBrickAdapter::state`
-// while the outer `&dyn BrickContext` stack frame is live.
-unsafe impl Send for ScopedCtxPtr {}
-unsafe impl Sync for ScopedCtxPtr {}
-
 struct WasmStoreState {
     limits: StoreLimits,
-    active_ctx: Option<ScopedCtxPtr>,
+    active_ctx: Option<Arc<dyn BrickContext>>,
 }
 
 impl WasmStoreState {
@@ -62,10 +46,9 @@ impl WasmStoreState {
     }
 
     fn ctx(&self) -> Result<&dyn BrickContext, BrickError> {
-        let ptr = self.active_ctx.ok_or_else(|| {
-            BrickError::Internal("host import invoked without active BrickContext".into())
-        })?;
-        Ok(unsafe { &*ptr.0 })
+        self.active_ctx
+            .as_deref()
+            .ok_or_else(|| BrickError::Internal("host import invoked without active BrickContext".into()))
     }
 }
 
@@ -285,7 +268,7 @@ impl WasmBrickAdapter {
                     self.0.store.data_mut().active_ctx = None;
                 }
             }
-            guard.store.data_mut().active_ctx = Some(ScopedCtxPtr::from_ref(ctx));
+            guard.store.data_mut().active_ctx = ctx.clone_arc();
             let state_guard = StateCtxGuard(&mut guard);
             f(state_guard.0)
         };

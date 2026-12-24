@@ -467,7 +467,11 @@ fn tauri_mock_ipc_commands_bridge_buffer_edits_and_htmx_swaps() {
 
 #[test]
 fn ui_index_html_uses_htmx_and_alpine_without_node_pipeline() {
-    let html = include_str!("../ui/index.html");
+    let html = format!(
+        "{}\n{}",
+        include_str!("../ui/index.html"),
+        include_str!("../ui/shell.js")
+    );
     assert!(html.contains("htmx"), "index.html must reference HTMX");
     assert!(
         html.contains("alpine") || html.contains("Alpine"),
@@ -562,20 +566,26 @@ fn tauri_brick_manager_ipc_and_theme_swapping_work_end_to_end() {
         "LeftSidebar",
         r#"<div class="brick-panel">Alpha Panel</div>"#,
     );
-    write_ui_brick(
+    let dir_a = write_ui_brick(
         &ws.path,
         "theme-a",
         "@test/theme-a",
         "StatusBar",
         r#"<div data-brick-theme="theme-a"><style id="brick-theme-vars">:root { --bg: #111111; --accent: #ff0000; }</style>Theme A</div>"#,
     );
-    write_ui_brick(
+    let dir_b = write_ui_brick(
         &ws.path,
         "theme-b",
         "@test/theme-b",
         "StatusBar",
         r#"<div data-brick-theme="theme-b"><style id="brick-theme-vars">:root { --bg: #222222; --accent: #00ff00; }</style>Theme B</div>"#,
     );
+    for (dir, name) in [(dir_a, "Theme A"), (dir_b, "Theme B")] {
+        let toml_path = dir.join("brick.toml");
+        let mut toml = fs::read_to_string(&toml_path).unwrap();
+        toml.push_str(&format!("\n[theme]\nname = \"{name}\"\nvars = {{ bg = \"#111111\" }}\n"));
+        fs::write(&toml_path, toml).unwrap();
+    }
 
     let state = AppState::with_workspace(&ws.path);
     let app = configure_builder(tauri::test::mock_builder(), state)
@@ -909,7 +919,11 @@ fn htmx_files_routes_open_and_save_workspace_files() {
 
 #[test]
 fn ui_index_html_exposes_file_menu_and_editor_refresh_events() {
-    let html = include_str!("../ui/index.html");
+    let html = format!(
+        "{}\n{}",
+        include_str!("../ui/index.html"),
+        include_str!("../ui/shell.js")
+    );
     assert!(html.contains("menubar"), "index.html must render a menu bar");
     assert!(html.contains("New Buffer"));
     assert!(html.contains("Open File"));
@@ -1154,7 +1168,11 @@ fn htmx_palette_routes_list_commands_and_files_close_and_handle_errors() {
 
 #[test]
 fn ui_index_html_exposes_command_palette_and_core_keybindings() {
-    let html = include_str!("../ui/index.html");
+    let html = format!(
+        "{}\n{}",
+        include_str!("../ui/index.html"),
+        include_str!("../ui/shell.js")
+    );
     for needle in [
         "slot-command-palette-host",
         "/palette",
@@ -1171,4 +1189,35 @@ fn ui_index_html_exposes_command_palette_and_core_keybindings() {
             "ui/index.html must contain '{needle}' for spec 005"
         );
     }
+}
+
+#[test]
+fn ui_csp_and_externalized_assets_have_no_inline_scripts_or_unsafe_eval() {
+    let html = include_str!("../ui/index.html");
+    assert!(
+        html.contains("./shell.js") && html.contains("./shell.css"),
+        "index.html must reference ./shell.js and ./shell.css"
+    );
+    assert!(
+        !html.contains("<style>") && !html.contains("<script>"),
+        "index.html must not contain inline <style> or <script> blocks"
+    );
+
+    let conf: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+    let csp = conf["app"]["security"]["csp"]
+        .as_str()
+        .expect("csp string in tauri.conf.json");
+    assert!(
+        !csp.contains("unsafe-eval"),
+        "CSP must not contain unsafe-eval: {csp}"
+    );
+    let script_src = csp
+        .split(';')
+        .find(|part| part.trim_start().starts_with("script-src"))
+        .expect("script-src directive in CSP");
+    assert!(
+        !script_src.contains("unsafe-inline"),
+        "script-src must not contain unsafe-inline: {script_src}"
+    );
 }

@@ -28,6 +28,7 @@ struct LoadedBrick {
 }
 
 /// Capability-scoped [`BrickContext`] implementation backed by [`BrickHost`].
+#[derive(Clone)]
 struct CoreBrickContext {
     brick_id: String,
     capabilities: HashSet<Capability>,
@@ -36,6 +37,10 @@ struct CoreBrickContext {
 }
 
 impl BrickContext for CoreBrickContext {
+    fn clone_arc(&self) -> Option<Arc<dyn BrickContext>> {
+        Some(Arc::new(self.clone()))
+    }
+
     fn brick_id(&self) -> &str {
         &self.brick_id
     }

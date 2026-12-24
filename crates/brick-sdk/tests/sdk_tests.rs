@@ -13,6 +13,7 @@ id = "@official/file-explorer"
 name = "File Explorer"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [ui]
 slot = "LeftSidebar"
@@ -285,6 +286,7 @@ capabilities = ["ui:slot"]
 id = "@official/file-explorer"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 enabled = false
 
 [wasm]
@@ -304,6 +306,7 @@ capabilities = ["fs:read"]
             entry: "custom/explorer.wasm".to_string(),
             memory_limit_bytes: 8_388_608,
             fuel_limit: 1_000_000,
+            abi: 1,
         })
     );
 
@@ -313,6 +316,7 @@ capabilities = ["fs:read"]
 id = "@official/wasm-default"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [wasm]
 "#,
@@ -326,6 +330,7 @@ tier = "wasm"
 id = "@official/git-status-sidecar"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [ui]
 slot = "RightSidebar"
@@ -403,6 +408,7 @@ command = "./bin/server"
 id = "@test/wasm-sidecar"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [sidecar]
 command = "./bin/server"
@@ -417,6 +423,7 @@ command = "./bin/server"
 id = "@test/wasm-priv"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["{cap}"]
@@ -435,6 +442,7 @@ capabilities = ["{cap}"]
 id = "@test/sidecar-wasm"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["sidecar:spawn"]
@@ -454,6 +462,7 @@ command = "./bin/server"
 id = "@test/sidecar-no-table"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["sidecar:spawn"]
@@ -470,6 +479,7 @@ capabilities = ["sidecar:spawn"]
 id = "@test/sidecar-empty-cmd"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["sidecar:spawn"]
@@ -489,6 +499,7 @@ command = "   "
 id = "@test/sidecar-no-cap"
 version = "0.1.0"
 tier = "sidecar"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["fs:read"]
@@ -602,4 +613,94 @@ fn wasm_abi_packing_envelopes_and_dispatch_helpers_roundtrip() {
     assert_eq!(brick_sdk::wasm::alloc_raw(0), 0);
     assert_eq!(brick_sdk::wasm::alloc_raw(-1), 0);
     unsafe { dealloc_raw(0, 10) };
+}
+
+#[test]
+fn manifest_enforces_sdk_version_wasm_abi_and_theme_table() {
+    // Missing [brick].sdk is rejected for wasm/sidecar, allowed (with warning) for ui
+    let wasm_missing_sdk = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/wasm-no-sdk"
+version = "0.1.0"
+tier = "wasm"
+
+[wasm]
+abi = 1
+
+[permissions]
+capabilities = ["fs:read"]
+"#,
+    );
+    assert!(wasm_missing_sdk.is_err(), "wasm without sdk must be rejected");
+
+    let ui_missing_sdk = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/ui-no-sdk"
+version = "0.1.0"
+tier = "ui"
+
+[permissions]
+capabilities = ["ui:slot"]
+"#,
+    );
+    assert!(ui_missing_sdk.is_ok(), "ui without sdk should warn, not fail");
+
+    // Incompatible sdk version is rejected
+    let bad_sdk = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/bad-sdk"
+version = "0.1.0"
+tier = "ui"
+sdk = "^2.0"
+
+[permissions]
+capabilities = ["ui:slot"]
+"#,
+    );
+    assert!(bad_sdk.is_err(), "incompatible sdk ^2.0 must be rejected");
+
+    // [wasm].abi mismatch is rejected
+    let bad_abi = BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/bad-abi"
+version = "0.1.0"
+tier = "wasm"
+sdk = "^0.1"
+sdk = "^0.1"
+
+[wasm]
+abi = 99
+
+[permissions]
+capabilities = ["fs:read"]
+"#,
+    );
+    assert!(bad_abi.is_err(), "wasm abi != 1 must be rejected");
+
+    // [theme] table parsing
+    let theme = BrickManifest::from_toml(
+        r##"
+[brick]
+id = "@test/nord"
+version = "0.1.0"
+tier = "ui"
+sdk = "^0.1"
+
+[theme]
+name = "Nord"
+vars = { bg = "#2e3440", fg = "#eceff4" }
+
+[permissions]
+capabilities = ["ui:slot"]
+"##,
+    )
+    .expect("valid theme manifest");
+    assert!(theme.is_theme());
+    let theme_cfg = theme.theme.as_ref().expect("theme config");
+    assert_eq!(theme_cfg.name, "Nord");
+    assert_eq!(theme_cfg.vars.get("bg").map(String::as_str), Some("#2e3440"));
 }

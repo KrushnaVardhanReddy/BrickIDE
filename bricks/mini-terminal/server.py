@@ -153,12 +153,12 @@ def render_html(slot):
         )
 
     form_html = (
-        f'<form class="terminal-form" hx-post="/commands/mini_terminal.exec" hx-target="#slot-{slug}" hx-swap="none" '
+        f'<div class="terminal-form" hx-post="/commands/mini_terminal.exec" hx-target="#slot-{slug}" hx-swap="none" '
         'style="display:flex;gap:0.4rem;margin-top:0.5rem;">'
         '<input type="text" name="command" placeholder="Run shell command..." '
         'style="flex:1;min-width:0;padding:0.3rem 0.5rem;border:1px solid var(--border);border-radius:4px;background:var(--panel-alt);color:var(--text);font-size:0.78rem;" />'
         '<button type="submit" class="btn-primary">Run</button>'
-        "</form>"
+        "</div>"
     )
 
     stream_box = (

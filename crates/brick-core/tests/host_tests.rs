@@ -97,6 +97,7 @@ id = "@official/word-counter"
 name = "Word Counter"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [ui]
 slot = "LeftSidebar"
@@ -369,6 +370,7 @@ fn failing_brick_event_handler_emits_brick_error_without_breaking_other_subscrib
 id = "@test/failing-event"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["events:subscribe"]
@@ -557,6 +559,7 @@ fn load_brick_rolls_back_when_brick_loaded_event_publish_fails() {
 id = "@test/publish-fail"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [ui]
 slot = "LeftSidebar"
@@ -611,6 +614,7 @@ fn unloaded_brick_cannot_reregister_bus_entries_during_unload() {
 id = "@test/sneaky-unload"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["events:subscribe", "commands:register"]
@@ -1253,6 +1257,7 @@ id = "@test/cmd-brick"
 name = "Cmd Brick"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["commands:register"]

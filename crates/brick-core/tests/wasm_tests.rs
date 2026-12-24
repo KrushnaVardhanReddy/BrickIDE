@@ -136,6 +136,7 @@ id = "@test/wasm-probe"
 name = "WASM Probe"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [ui]
 slot = "LeftSidebar"
@@ -208,6 +209,7 @@ fn wasm_adapter_enforces_all_capabilities_at_host_boundary() {
 id = "@test/wasm-probe"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["commands:register"]
@@ -247,6 +249,7 @@ capabilities = ["commands:register"]
 id = "@test/wasm-probe"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [permissions]
 capabilities = [
@@ -314,6 +317,7 @@ fn wasm_adapter_enforces_fuel_limit_memory_limit_and_isolates_traps() {
 id = "@test/infinite-loop"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [wasm]
 entry = "plugin.wasm"
@@ -352,6 +356,7 @@ capabilities = []
 id = "@test/oom"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [wasm]
 entry = "plugin.wasm"
@@ -379,6 +384,7 @@ capabilities = []
 id = "@test/wasm-probe"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["events:subscribe", "commands:register"]
@@ -419,6 +425,7 @@ fn wasm_adapter_handles_reentrant_events_without_mutex_deadlock() {
 id = "@test/wasm-probe"
 version = "0.1.0"
 tier = "wasm"
+sdk = "^0.1"
 
 [permissions]
 capabilities = ["fs:read", "events:subscribe", "events:publish", "commands:register"]
