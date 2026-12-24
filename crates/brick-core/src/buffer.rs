@@ -460,6 +460,16 @@ impl BufferManager {
             .map(TextBuffer::snapshot))
     }
 
+    /// Sets the cursor position on buffer `id`.
+    pub fn set_cursor(&self, id: BufferId, pos: Position) -> Result<(), BrickError> {
+        let mut inner = self.inner.write().expect("buffer lock poisoned");
+        let buf = inner
+            .buffers
+            .get_mut(&id)
+            .ok_or_else(|| BrickError::NotFound(format!("buffer {} not found", id.as_u64())))?;
+        buf.set_cursor(pos)
+    }
+
     /// Applies a [`TextEdit`] to buffer `id`, returning its new version and emitting `buffer:changed`.
     pub fn apply_edit(&self, id: BufferId, edit: TextEdit) -> Result<u64, BrickError> {
         let (version, is_dirty) = {

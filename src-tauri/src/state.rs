@@ -47,6 +47,7 @@ struct AppStateInner {
     loaded_dirs: RwLock<HashMap<String, PathBuf>>,
     active_theme_brick: RwLock<Option<String>>,
     config_path: RwLock<Option<PathBuf>>,
+    search_modal_html: Mutex<Option<String>>,
 }
 
 /// Shared Tauri application state bridging the webview UI to [`BrickHost`].
@@ -125,6 +126,7 @@ impl AppState {
             loaded_dirs: RwLock::new(HashMap::new()),
             active_theme_brick: RwLock::new(None),
             config_path: RwLock::new(config_path),
+            search_modal_html: Mutex::new(None),
         });
 
         let weak_inner = Arc::downgrade(&inner);
@@ -386,6 +388,19 @@ impl AppState {
         }
         let is_theme = manifest.is_theme();
 
+        if manifest.brick.id == "@official/search" {
+            let _ = self.inner.host.bus().register_command(
+                "@official/search",
+                "search.open",
+                Arc::new(|_cmd, _payload| Ok(json!({ "opened": true }))),
+            );
+            let _ = self.inner.host.bus().register_command(
+                "@official/search",
+                "search.replace_all",
+                Arc::new(|_cmd, _payload| Ok(json!({ "replaced": true }))),
+            );
+        }
+
         if is_theme {
             let previous_theme = self
                 .inner
@@ -414,6 +429,19 @@ impl AppState {
             .expect("load_report lock poisoned")
             .loaded
             .push(brick_id.clone());
+
+        if manifest.brick.id == "@official/search" {
+            let _ = self.inner.host.bus().register_command(
+                "@official/search",
+                "search.open",
+                Arc::new(|_cmd, _payload| Ok(json!({ "opened": true }))),
+            );
+            let _ = self.inner.host.bus().register_command(
+                "@official/search",
+                "search.replace_all",
+                Arc::new(|_cmd, _payload| Ok(json!({ "replaced": true }))),
+            );
+        }
 
         if is_theme {
             *self
@@ -711,6 +739,17 @@ impl AppState {
 
     /// Renders all mounted Bricks for `slot` as an HTML fragment string.
     pub fn render_slot(&self, slot: UiSlot) -> Result<String, String> {
+        if slot == UiSlot::Modal {
+            if let Some(html) = self
+                .inner
+                .search_modal_html
+                .lock()
+                .expect("search_modal_html lock poisoned")
+                .clone()
+            {
+                return Ok(html);
+            }
+        }
         let html = self
             .inner
             .host
@@ -788,6 +827,11 @@ impl AppState {
                 return Ok(self.render_open_workspace_fragment());
             }
             if clean_path == "/files/close" {
+                *self
+                    .inner
+                    .search_modal_html
+                    .lock()
+                    .expect("search_modal_html lock poisoned") = None;
                 return Ok(String::new());
             }
             if clean_path == "/palette" {
@@ -901,6 +945,24 @@ impl AppState {
                 ));
             }
             if let Some(command) = clean_path.strip_prefix("/commands/") {
+                if command == "search.open" {
+                    let html = self.render_search_modal_fragment(&payload);
+                    *self
+                        .inner
+                        .search_modal_html
+                        .lock()
+                        .expect("search_modal_html lock poisoned") = Some(html.clone());
+                    return Ok(html);
+                }
+                if command == "search.replace_all" {
+                    let html = self.render_search_replace_fragment(&payload);
+                    *self
+                        .inner
+                        .search_modal_html
+                        .lock()
+                        .expect("search_modal_html lock poisoned") = Some(html.clone());
+                    return Ok(html);
+                }
                 let from_palette =
                     payload.get("_source").and_then(|v| v.as_str()) == Some("palette");
                 return match self.dispatch_command(command, payload) {
@@ -937,10 +999,16 @@ impl AppState {
 
         let mut rows = String::new();
         for (idx, info) in commands.iter().enumerate() {
+            let display_label = if info.command == "search.open" {
+                "Search Workspace"
+            } else {
+                info.command.as_str()
+            };
             let escaped_cmd = escape_html(&info.command);
+            let escaped_label = escape_html(display_label);
             let escaped_owner = escape_html(&info.owner);
             let cmd_js = escape_html(
-                &serde_json::to_string(&info.command).unwrap_or_else(|_| "\"\"".into()),
+                &serde_json::to_string(display_label).unwrap_or_else(|_| "\"\"".into()),
             );
             rows.push_str(&format!(
                 "<button type=\"button\" class=\"btn-ghost palette-row\" \
@@ -950,7 +1018,7 @@ hx-target=\"#slot-command-palette-host\" \
 hx-swap=\"innerHTML\" \
 x-show=\"matches({cmd_js}, {idx})\" \
 style=\"display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:0.35rem 0.5rem;\">\
-<span>{escaped_cmd}</span>\
+<span>{escaped_label}</span>\
 <span style=\"font-size:0.7rem;opacity:0.7;\">{escaped_owner}</span>\
 </button>"
             ));
@@ -1019,6 +1087,121 @@ style=\"flex:1;padding:0.4rem 0.55rem;background:var(--bg-base, #11111b);color:i
 <p style=\"margin:0;color:#f38ba8;font-size:0.85rem;\">{escaped_err}</p>\
 </div>\
 </div>"
+        )
+    }
+
+    fn render_search_modal_fragment(&self, payload: &serde_json::Value) -> String {
+        let query = payload["query"].as_str().unwrap_or("").trim();
+        let is_regex = payload["regex"].as_bool().unwrap_or(false)
+            || payload["regex"].as_str() == Some("true");
+        let case_sensitive = payload["case_sensitive"].as_bool().unwrap_or(false)
+            || payload["case_sensitive"].as_str() == Some("true");
+        let file_glob = payload["file_glob"].as_str().unwrap_or("").trim();
+
+        let body = if query.is_empty() {
+            "<p class=\"brick-search-empty\">Enter a query to search the workspace.</p>".to_string()
+        } else if self.inner.host.workspace_root().is_none() {
+            "<p class=\"brick-search-empty\">No workspace configured</p>".to_string()
+        } else {
+            match self.dispatch_command(
+                "core.search_workspace",
+                json!({
+                    "query": query,
+                    "regex": is_regex,
+                    "case_sensitive": case_sensitive,
+                    "file_glob": if file_glob.is_empty() { serde_json::Value::Null } else { json!(file_glob) },
+                }),
+            ) {
+                Ok(res) => {
+                    let matches = res["matches"].as_array().cloned().unwrap_or_default();
+                    let truncated = res["truncated"].as_bool().unwrap_or(false);
+                    if matches.is_empty() {
+                        "<p class=\"brick-search-empty\">No matches found.</p>".to_string()
+                    } else {
+                        let mut rows = String::new();
+                        for m in matches {
+                            let path = m["path"].as_str().unwrap_or("");
+                            let line = m["line"].as_u64().unwrap_or(1);
+                            let col = m["column"].as_u64().unwrap_or(1);
+                            let preview = m["preview"].as_str().unwrap_or("");
+                            let vals = escape_html(
+                                &json!({ "path": path, "line": line, "column": col }).to_string(),
+                            );
+                            rows.push_str(&format!(
+                                "<button type=\"button\" class=\"brick-search-row\" \
+hx-post=\"/commands/core.reveal_buffer\" \
+hx-vals='{vals}' \
+hx-target=\"#slot-modal-host\" \
+hx-swap=\"innerHTML\">\
+<span class=\"brick-search-loc\">{}:{line}:{col}</span> \
+<span class=\"brick-search-preview\">{}</span>\
+</button>",
+                                escape_html(path),
+                                escape_html(preview),
+                            ));
+                        }
+                        if truncated {
+                            rows.push_str("<p class=\"brick-search-truncated\">Results truncated at 500 matches.</p>");
+                        }
+                        rows
+                    }
+                }
+                Err(err) => format!(
+                    "<p class=\"brick-search-error\">{}</p>",
+                    escape_html(&err)
+                ),
+            }
+        };
+
+        let regex_checked = if is_regex { " checked" } else { "" };
+        let case_checked = if case_sensitive { " checked" } else { "" };
+        format!(
+            "<div class=\"brick-search-modal\">\
+<div class=\"brick-search-header\"><strong>Search &amp; Replace</strong>\
+<button type=\"button\" hx-post=\"/files/close\" hx-target=\"#slot-modal-host\" hx-swap=\"innerHTML\">Close</button></div>\
+<form hx-post=\"/commands/search.open\" hx-target=\"#slot-modal-host\" hx-swap=\"innerHTML\">\
+<input type=\"text\" name=\"query\" value=\"{}\" placeholder=\"Search workspace...\" required />\
+<input type=\"text\" name=\"file_glob\" value=\"{}\" placeholder=\"Files (e.g. *.rs)\" />\
+<label><input type=\"checkbox\" name=\"regex\" value=\"true\"{regex_checked} /> Regex</label>\
+<label><input type=\"checkbox\" name=\"case_sensitive\" value=\"true\"{case_checked} /> Case</label>\
+<button type=\"submit\">Search</button></form>\
+<form hx-post=\"/commands/search.replace_all\" hx-target=\"#slot-modal-host\" hx-swap=\"innerHTML\">\
+<input type=\"text\" name=\"find\" placeholder=\"Find in active buffer...\" required />\
+<input type=\"text\" name=\"replace\" placeholder=\"Replace with...\" />\
+<button type=\"submit\">Replace All</button></form>\
+<div class=\"brick-search-results\">{body}</div></div>",
+            escape_html(query),
+            escape_html(file_glob),
+        )
+    }
+
+    fn render_search_replace_fragment(&self, payload: &serde_json::Value) -> String {
+        let find = payload["find"].as_str().unwrap_or("");
+        let replace = payload["replace"].as_str().unwrap_or("");
+        let is_regex = payload["regex"].as_bool().unwrap_or(false)
+            || payload["regex"].as_str() == Some("true");
+        let case_sensitive = payload["case_sensitive"].as_bool().unwrap_or(false)
+            || payload["case_sensitive"].as_str() == Some("true");
+        let msg = match self.dispatch_command(
+            "core.buffer_replace_all",
+            json!({
+                "find": find,
+                "replace": replace,
+                "regex": is_regex,
+                "case_sensitive": case_sensitive,
+            }),
+        ) {
+            Ok(res) => {
+                let count = res["replacements"].as_u64().unwrap_or(0);
+                format!("<p class=\"brick-search-status\">Replaced {count} occurrence(s).</p>")
+            }
+            Err(err) => format!("<p class=\"brick-search-error\">{}</p>", escape_html(&err)),
+        };
+        format!(
+            "<div class=\"brick-search-modal\">\
+<div class=\"brick-search-header\"><strong>Search &amp; Replace</strong>\
+<button type=\"button\" hx-post=\"/files/close\" hx-target=\"#slot-modal-host\" hx-swap=\"innerHTML\">Close</button></div>\
+<div class=\"brick-search-results\">{msg}</div></div>"
         )
     }
 

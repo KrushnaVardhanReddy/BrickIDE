@@ -1511,3 +1511,184 @@ fn workspace_watcher_emits_file_events_buffer_stale_and_suppresses_noise_dirs() 
     let current = host.buffers().get(buf_snap.id).unwrap();
     assert_eq!(current.content, "initial");
 }
+
+#[test]
+fn core_search_workspace_literal_regex_case_glob_caps_binary_and_errors() {
+    // No workspace configured -> empty matches, truncated: false
+    let no_ws_host = BrickHost::new();
+    let no_ws_res = no_ws_host
+        .bus()
+        .dispatch_command("core.search_workspace", json!({ "query": "hello" }))
+        .expect("search without workspace must succeed with empty matches");
+    assert_eq!(no_ws_res["matches"], json!([]));
+    assert_eq!(no_ws_res["truncated"], json!(false));
+
+    let ws = Spec003TempWorkspace::new("search-ws");
+    std::fs::create_dir_all(ws.path.join("src")).unwrap();
+    std::fs::write(
+        ws.path.join("src/main.rs"),
+        "fn Alpha() {}\nlet alpha = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path.join("notes.txt"), "Alpha in notes\n").unwrap();
+    // Binary/non-UTF-8 file should be skipped, not fatal
+    std::fs::write(ws.path.join("binary.bin"), [0xff, 0xfe, 0x00, b'A']).unwrap();
+
+    let host = BrickHost::with_workspace(&ws.path);
+
+    // Blank query -> InvalidInput
+    let blank_err = host
+        .bus()
+        .dispatch_command("core.search_workspace", json!({ "query": "   " }))
+        .unwrap_err();
+    assert!(matches!(blank_err, BrickError::InvalidInput(_)));
+
+    // Invalid regex -> InvalidInput naming pattern
+    let regex_err = host
+        .bus()
+        .dispatch_command(
+            "core.search_workspace",
+            json!({ "query": "[unclosed", "regex": true }),
+        )
+        .unwrap_err();
+    assert!(matches!(regex_err, BrickError::InvalidInput(ref msg) if msg.contains("[unclosed")));
+
+    // Case-insensitive literal search across all files
+    let res = host
+        .bus()
+        .dispatch_command("core.search_workspace", json!({ "query": "alpha" }))
+        .unwrap();
+    let matches = res["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 3);
+    assert_eq!(res["truncated"], json!(false));
+    assert_eq!(matches[0]["path"], "notes.txt");
+    assert_eq!(matches[0]["line"], 1);
+    assert_eq!(matches[0]["column"], 1);
+    assert!(matches[0]["preview"].as_str().unwrap().contains(">>Alpha<<"));
+
+    // Case-sensitive + glob filter
+    let res_cs = host
+        .bus()
+        .dispatch_command(
+            "core.search_workspace",
+            json!({ "query": "Alpha", "case_sensitive": true, "file_glob": "*.rs" }),
+        )
+        .unwrap();
+    let cs_matches = res_cs["matches"].as_array().unwrap();
+    assert_eq!(cs_matches.len(), 1);
+    assert_eq!(cs_matches[0]["path"], "src/main.rs");
+    assert_eq!(cs_matches[0]["line"], 1);
+
+    // Regex search
+    let res_re = host
+        .bus()
+        .dispatch_command(
+            "core.search_workspace",
+            json!({ "query": r"let\s+alpha\s*=\s*\d+", "regex": true }),
+        )
+        .unwrap();
+    assert_eq!(res_re["matches"].as_array().unwrap().len(), 1);
+
+    // Truncation at 500 matches
+    let many_lines = "match_me\n".repeat(520);
+    std::fs::write(ws.path.join("many.txt"), many_lines).unwrap();
+    let res_trunc = host
+        .bus()
+        .dispatch_command("core.search_workspace", json!({ "query": "match_me" }))
+        .unwrap();
+    assert_eq!(res_trunc["matches"].as_array().unwrap().len(), 500);
+    assert_eq!(res_trunc["truncated"], json!(true));
+}
+
+#[test]
+fn core_buffer_replace_all_count_single_undo_and_errors() {
+    let host = BrickHost::new();
+    let id = host
+        .buffers()
+        .open_text(None, "foo bar foo baz Foo".to_string())
+        .unwrap();
+    host.buffers().set_active_buffer(id).unwrap();
+
+    // Empty find -> InvalidInput
+    let err = host
+        .bus()
+        .dispatch_command(
+            "core.buffer_replace_all",
+            json!({ "find": "", "replace": "x" }),
+        )
+        .unwrap_err();
+    assert!(matches!(err, BrickError::InvalidInput(_)));
+
+    // Zero-match no-op
+    let zero_res = host
+        .bus()
+        .dispatch_command(
+            "core.buffer_replace_all",
+            json!({ "find": "missing", "replace": "x" }),
+        )
+        .unwrap();
+    assert_eq!(zero_res["replacements"], json!(0));
+    assert!(!host.buffers().get(id).unwrap().is_dirty);
+
+    // Case-insensitive replace all -> 3 replacements, single undo step
+    let res = host
+        .bus()
+        .dispatch_command(
+            "core.buffer_replace_all",
+            json!({ "find": "foo", "replace": "qux", "case_sensitive": false }),
+        )
+        .unwrap();
+    assert_eq!(res["replacements"], json!(3));
+    assert_eq!(host.buffers().get(id).unwrap().content, "qux bar qux baz qux");
+    assert!(host.buffers().get(id).unwrap().is_dirty);
+
+    // Single undo restores original content
+    host.buffers().undo(id).unwrap();
+    assert_eq!(host.buffers().get(id).unwrap().content, "foo bar foo baz Foo");
+}
+
+#[test]
+fn core_reveal_buffer_opens_activates_and_clamps_cursor() {
+    let ws = Spec003TempWorkspace::new("reveal-buf");
+    std::fs::write(ws.path.join("hello.txt"), "line1\nline2\n").unwrap();
+    let host = BrickHost::with_workspace(&ws.path);
+    let initial_id = host.buffers().open_text(None, "initial").unwrap();
+    host.buffers().set_active_buffer(initial_id).unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_clone = Arc::clone(&events);
+    host.bus()
+        .subscribe(
+            "test-reveal",
+            "buffer:active_changed",
+            Arc::new(move |event| {
+                events_clone.lock().unwrap().push((event.topic.clone(), event.payload.clone()));
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    // Missing path -> error
+    let err = host
+        .bus()
+        .dispatch_command("core.reveal_buffer", json!({ "path": "missing.txt" }));
+    assert!(err.is_err());
+
+    // Reveal with out-of-range line/column -> clamps instead of erroring
+    let res = host
+        .bus()
+        .dispatch_command(
+            "core.reveal_buffer",
+            json!({ "path": "hello.txt", "line": 999, "column": 999 }),
+        )
+        .unwrap();
+    let buf_id = brick_sdk::BufferId::new(res["buffer_id"].as_u64().unwrap());
+    let snap = host.buffers().get(buf_id).unwrap();
+    assert_eq!(host.buffers().active_buffer_id(), Some(buf_id));
+    assert!(snap.cursor.line <= 2);
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(t, _)| t == "buffer:active_changed"));
+}

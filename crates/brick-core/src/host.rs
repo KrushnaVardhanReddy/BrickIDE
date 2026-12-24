@@ -308,6 +308,143 @@ impl BrickHost {
         let host_weak = Arc::downgrade(&host);
         let _ = host.bus.register_internal_command(
             "core",
+            "core.search_workspace",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let query = payload["query"].as_str().unwrap_or("");
+                if query.trim().is_empty() {
+                    return Err(BrickError::InvalidInput(
+                        "core.search_workspace requires non-empty 'query'".into(),
+                    ));
+                }
+                let is_regex = payload["regex"].as_bool().unwrap_or(false);
+                let case_sensitive = payload["case_sensitive"].as_bool().unwrap_or(false);
+                let file_glob = payload["file_glob"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (matches, truncated) =
+                    host.search_workspace(query, is_regex, case_sensitive, file_glob)?;
+                Ok(json!({
+                    "matches": matches,
+                    "truncated": truncated,
+                }))
+            }),
+        );
+
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.buffer_replace_all",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let find = payload["find"].as_str().unwrap_or("");
+                if find.is_empty() {
+                    return Err(BrickError::InvalidInput(
+                        "core.buffer_replace_all requires non-empty 'find'".into(),
+                    ));
+                }
+                let replace = payload["replace"].as_str().unwrap_or("");
+                let is_regex = payload["regex"].as_bool().unwrap_or(false);
+                let case_sensitive = payload["case_sensitive"].as_bool().unwrap_or(false);
+                let buffer_id = payload["buffer_id"]
+                    .as_u64()
+                    .or_else(|| payload["bufferId"].as_u64())
+                    .map(BufferId::new)
+                    .or_else(|| host.buffers.active_buffer_id())
+                    .ok_or_else(|| {
+                        BrickError::InvalidInput(
+                            "core.buffer_replace_all requires an active buffer".into(),
+                        )
+                    })?;
+
+                let re = compile_search_regex(find, is_regex, case_sensitive)?;
+                let snap = host.buffers.get(buffer_id)?;
+                let mut count: usize = 0;
+                let mut new_content = String::with_capacity(snap.content.len());
+                let mut last_end = 0;
+                for caps in re.captures_iter(&snap.content) {
+                    let m = caps.get(0).expect("full match must exist");
+                    new_content.push_str(&snap.content[last_end..m.start()]);
+                    if is_regex {
+                        caps.expand(replace, &mut new_content);
+                    } else {
+                        new_content.push_str(replace);
+                    }
+                    last_end = m.end();
+                    count += 1;
+                }
+                if count == 0 {
+                    return Ok(json!({ "replacements": 0 }));
+                }
+                new_content.push_str(&snap.content[last_end..]);
+                host.buffers.apply_edit(
+                    buffer_id,
+                    brick_sdk::TextEdit::Replace {
+                        start: 0,
+                        end: snap.content.len(),
+                        text: new_content,
+                    },
+                )?;
+                Ok(json!({ "replacements": count }))
+            }),
+        );
+
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.reveal_buffer",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let rel_path = payload["path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        BrickError::InvalidInput(
+                            "core.reveal_buffer requires non-empty 'path'".into(),
+                        )
+                    })?;
+                let (canon_path, content) = host.read_workspace_file(rel_path)?;
+                let id = if let Some(existing_id) = host.buffers.find_by_path(&canon_path) {
+                    existing_id
+                } else {
+                    host.buffers.open_text(Some(canon_path.clone()), content)?
+                };
+                if let Some(line_1) = payload["line"].as_u64() {
+                    let col_1 = payload["column"].as_u64().unwrap_or(1);
+                    let snap = host.buffers.get(id)?;
+                    let lines: Vec<&str> = snap.content.split('\n').collect();
+                    let max_line = lines.len().max(1);
+                    let clamped_line = (line_1 as usize).clamp(1, max_line);
+                    let line_text = lines.get(clamped_line - 1).copied().unwrap_or("");
+                    let max_col = line_text.chars().count() + 1;
+                    let clamped_col = (col_1 as usize).clamp(1, max_col);
+                    // Cursor position is 0-based in Position.
+                    let _ = host.buffers.set_cursor(
+                        id,
+                        brick_sdk::Position {
+                            line: clamped_line - 1,
+                            column: clamped_col - 1,
+                        },
+                    );
+                }
+                host.buffers.set_active_buffer(id)?;
+                Ok(json!({
+                    "buffer_id": id.as_u64(),
+                }))
+            }),
+        );
+
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
             "core.save_file",
             Arc::new(move |_cmd, payload| {
                 let host = host_weak
@@ -797,6 +934,66 @@ impl BrickHost {
         files.sort();
         files.truncate(WORKSPACE_LIST_MAX_FILES);
         files
+    }
+
+    /// Searches workspace files line-by-line, returning up to 500 matches and a truncation flag.
+    pub fn search_workspace(
+        &self,
+        query: &str,
+        is_regex: bool,
+        case_sensitive: bool,
+        file_glob: Option<&str>,
+    ) -> Result<(Vec<serde_json::Value>, bool), BrickError> {
+        const MAX_SEARCH_MATCHES: usize = 500;
+        let re = compile_search_regex(query, is_regex, case_sensitive)?;
+        let Some(root) = self.workspace_root() else {
+            return Ok((Vec::new(), false));
+        };
+        let Ok(canon_root) = std::fs::canonicalize(&root) else {
+            return Ok((Vec::new(), false));
+        };
+        let files = self.list_workspace_files();
+        let mut matches = Vec::new();
+        let mut truncated = false;
+
+        'outer: for rel in files {
+            if let Some(glob) = file_glob {
+                if !glob_matches(glob, &rel) {
+                    continue;
+                }
+            }
+            let full_path = canon_root.join(&rel);
+            let Ok(meta) = std::fs::metadata(&full_path) else {
+                continue;
+            };
+            if meta.len() as usize > MAX_FS_READ_BYTES {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&full_path) else {
+                continue;
+            };
+            // Skip binary / non-UTF-8 files without failing the search.
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            for (line_idx, line) in text.lines().enumerate() {
+                if let Some(m) = re.find(line) {
+                    if matches.len() >= MAX_SEARCH_MATCHES {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    let column = line[..m.start()].chars().count() + 1;
+                    let preview = build_preview(line, m.start(), m.end());
+                    matches.push(json!({
+                        "path": rel,
+                        "line": line_idx + 1,
+                        "column": column,
+                        "preview": preview,
+                    }));
+                }
+            }
+        }
+        Ok((matches, truncated))
     }
 
     pub fn buffers(&self) -> &Arc<BufferManager> {
@@ -1372,4 +1569,59 @@ fn is_ignored_watch_path(rel: &Path) -> bool {
         }
         _ => false,
     })
+}
+
+fn compile_search_regex(
+    pattern: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+) -> Result<regex::Regex, BrickError> {
+    let raw = if is_regex {
+        pattern.to_string()
+    } else {
+        regex::escape(pattern)
+    };
+    regex::RegexBuilder::new(&raw)
+        .case_insensitive(!case_sensitive)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|err| {
+            BrickError::InvalidInput(format!("invalid search pattern '{pattern}': {err}"))
+        })
+}
+
+fn glob_matches(glob: &str, path: &str) -> bool {
+    let target = if glob.contains('/') {
+        path
+    } else {
+        path.rsplit('/').next().unwrap_or(path)
+    };
+    let mut regex_str = String::from("^");
+    for ch in glob.chars() {
+        match ch {
+            '*' => regex_str.push_str(".*"),
+            '?' => regex_str.push('.'),
+            other => regex_str.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    regex_str.push('$');
+    regex::Regex::new(&regex_str)
+        .map(|re| re.is_match(target))
+        .unwrap_or(false)
+}
+
+fn build_preview(line: &str, match_start: usize, match_end: usize) -> String {
+    const MAX_PREVIEW_CHARS: usize = 200;
+    let marked = format!(
+        "{}>>{}<<{}",
+        &line[..match_start],
+        &line[match_start..match_end],
+        &line[match_end..]
+    );
+    let trimmed = marked.trim();
+    if trimmed.chars().count() <= MAX_PREVIEW_CHARS {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(MAX_PREVIEW_CHARS).collect()
+    }
 }

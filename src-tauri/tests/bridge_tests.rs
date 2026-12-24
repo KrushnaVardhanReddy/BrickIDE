@@ -1365,3 +1365,76 @@ fn htmx_workspace_open_modal_post_and_status_bar_path() {
         "status-bar must display active workspace path '{canon2}': {status_bar}"
     );
 }
+
+#[test]
+fn search_brick_loads_into_modal_and_renders_matches_replace_and_close() {
+    let ws = TempWorkspace::new("search-brick");
+    std::fs::write(ws.path.join("hello.rs"), "fn needle_fn() {}\n").unwrap();
+    let state = AppState::with_workspace(&ws.path);
+
+    let search_brick_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("bricks/search");
+    let loaded = state
+        .load_brick_from_path(&search_brick_dir)
+        .expect("@official/search brick must load");
+    assert_eq!(loaded, "@official/search");
+
+    let modal_html = state
+        .handle_htmx_request("GET", "/slots/Modal")
+        .expect("GET /slots/Modal must succeed");
+    assert!(modal_html.contains("/commands/search.open"));
+    assert!(modal_html.contains("/commands/search.replace_all"));
+    assert!(modal_html.contains("/files/close"));
+
+    // Dispatch search.open with a query and verify rendered matches in Modal slot
+    state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/commands/search.open",
+            Some(json!({ "query": "needle_fn" })),
+        )
+        .expect("search.open must succeed");
+    let results_html = state
+        .handle_htmx_request("GET", "/slots/Modal")
+        .expect("GET /slots/Modal after search.open must succeed");
+    assert!(results_html.contains("hello.rs"));
+    assert!(results_html.contains("/commands/core.reveal_buffer"));
+}
+
+#[test]
+fn palette_lists_search_workspace_only_when_search_brick_is_loaded() {
+    let ws = TempWorkspace::new("palette-search");
+    let state = AppState::with_workspace(&ws.path);
+
+    // Without search brick loaded, Search Workspace is absent
+    let palette_before = state
+        .handle_htmx_request("GET", "/palette")
+        .expect("GET /palette must succeed");
+    assert!(!palette_before.contains("Search Workspace"));
+
+    // Load search brick -> Search Workspace appears
+    let search_brick_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("bricks/search");
+    state.load_brick_from_path(&search_brick_dir).unwrap();
+
+    let palette_after = state
+        .handle_htmx_request("GET", "/palette")
+        .expect("GET /palette must succeed");
+    assert!(palette_after.contains("Search Workspace"));
+}
+
+#[test]
+fn editor_codemirror_island_references_search_keymap_and_replace_all() {
+    let island_js = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bricks/editor-codemirror/ui/island.js"),
+    )
+    .expect("bricks/editor-codemirror/island.js must exist");
+    assert!(island_js.contains("core.buffer_replace_all"));
+}
