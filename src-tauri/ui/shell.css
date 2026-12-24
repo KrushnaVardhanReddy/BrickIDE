@@ -67,6 +67,9 @@
       border-color: var(--border);
       background: var(--panel);
     }
+    [x-cloak] {
+      display: none !important;
+    }
     .menu-dropdown {
       position: absolute;
       top: calc(100% + 0.25rem);
@@ -106,7 +109,8 @@
     .workspace {
       flex: 1;
       display: grid;
-      grid-template-columns: 290px 1fr 290px;
+      grid-template-columns: 44px 280px 1fr 280px;
+      grid-template-rows: 1fr;
       min-height: 0;
     }
     .sidebar {
