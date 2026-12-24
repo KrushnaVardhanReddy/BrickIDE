@@ -711,12 +711,25 @@ impl AppState {
 
     /// Renders all mounted Bricks for `slot` as an HTML fragment string.
     pub fn render_slot(&self, slot: UiSlot) -> Result<String, String> {
-        self.inner
+        let html = self
+            .inner
             .host
             .slots()
             .render_slot(slot)
             .map(|frag| frag.into_inner())
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        if slot == UiSlot::StatusBar {
+            let ws_path = self
+                .dispatch_command("core.workspace_info", json!({}))
+                .ok()
+                .and_then(|v| v["path"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "No workspace".to_string());
+            let escaped = escape_html(&ws_path);
+            return Ok(format!(
+                r#"<span class="status-workspace" title="Active workspace">{escaped}</span>{html}"#
+            ));
+        }
+        Ok(html)
     }
 
     /// Dispatches a named command on the Event & Command Bus.
@@ -770,6 +783,9 @@ impl AppState {
             }
             if clean_path == "/files/save" {
                 return Ok(self.render_save_as_fragment());
+            }
+            if clean_path == "/workspace/open" {
+                return Ok(self.render_open_workspace_fragment());
             }
             if clean_path == "/files/close" {
                 return Ok(String::new());
@@ -834,6 +850,22 @@ impl AppState {
                     Ok(_) => Ok(String::new()),
                     Err(err) => Ok(self.render_modal_error_fragment(&format!(
                         "Failed to save '{path}': {err}"
+                    ))),
+                };
+            }
+            if clean_path == "/workspace/open" {
+                let path = match extract_path_payload(&payload) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return Ok(self.render_modal_error_fragment(&err));
+                    }
+                };
+                return match self
+                    .dispatch_command("core.open_workspace_folder", json!({ "path": path }))
+                {
+                    Ok(_) => Ok(String::new()),
+                    Err(err) => Ok(self.render_modal_error_fragment(&format!(
+                        "Failed to open workspace '{path}': {err}"
                     ))),
                 };
             }
@@ -1061,6 +1093,30 @@ style=\"flex:1;padding:0.4rem 0.55rem;background:var(--bg-base, #11111b);color:i
                     <div style="display:flex;gap:0.4rem;justify-content:flex-end;">
                         <button type="button" class="btn-ghost" hx-get="/files/close" hx-target="#slot-modal-host" hx-swap="innerHTML">Cancel</button>
                         <button type="submit" class="btn-primary">Save</button>
+                    </div>
+                </form>
+            </section>"##
+        )
+    }
+
+    fn render_open_workspace_fragment(&self) -> String {
+        let current = self
+            .dispatch_command("core.workspace_info", json!({}))
+            .ok()
+            .and_then(|v| v["path"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let escaped_current = escape_html(&current);
+        format!(
+            r##"<section class="brick-panel modal-panel" data-modal="open-workspace">
+                <header class="brick-header">
+                    <div><h3>Open Folder</h3><span class="brick-id">workspace directory path</span></div>
+                    <button type="button" class="btn-ghost" hx-get="/files/close" hx-target="#slot-modal-host" hx-swap="innerHTML">Close</button>
+                </header>
+                <form hx-post="/workspace/open" hx-target="#slot-modal-host" hx-swap="innerHTML" style="display:flex;flex-direction:column;gap:0.45rem;margin-top:0.45rem;">
+                    <input type="text" name="path" value="{escaped_current}" placeholder="/path/to/workspace" style="width:100%;padding:0.35rem 0.5rem;border:1px solid var(--border);border-radius:6px;background:var(--panel-alt);color:var(--text);font-size:0.8rem;" />
+                    <div style="display:flex;gap:0.4rem;justify-content:flex-end;">
+                        <button type="button" class="btn-ghost" hx-get="/files/close" hx-target="#slot-modal-host" hx-swap="innerHTML">Cancel</button>
+                        <button type="submit" class="btn-primary">Open</button>
                     </div>
                 </form>
             </section>"##

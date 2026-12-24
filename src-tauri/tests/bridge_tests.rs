@@ -1301,3 +1301,67 @@ fn editor_codemirror_island_mounts_into_main_editor_and_restores_fallback() {
         "index.html must toggle fallback textarea visibility via mainEditorOccupied"
     );
 }
+
+#[test]
+fn htmx_workspace_open_modal_post_and_status_bar_path() {
+    let ws1 = TempWorkspace::new("ws-open-1");
+    let ws2 = TempWorkspace::new("ws-open-2");
+    let canon2 = std::fs::canonicalize(&ws2.path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let state = AppState::with_workspace(&ws1.path);
+
+    // 1. File menu in index.html exposes "Open Folder…"
+    let index_html = include_str!("../ui/index.html");
+    assert!(
+        index_html.contains("openModal('/workspace/open')")
+            && index_html.contains("Open Folder"),
+        "index.html File menu must expose Open Folder…"
+    );
+
+    // 2. GET /workspace/open returns modal form posting to /workspace/open
+    let modal = state
+        .handle_htmx_request("GET", "/workspace/open")
+        .expect("GET /workspace/open");
+    assert!(
+        modal.contains("hx-post=\"/workspace/open\""),
+        "modal must post to /workspace/open: {modal}"
+    );
+
+    // 3. POST /workspace/open with invalid path renders error fragment
+    let err_html = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/workspace/open",
+            Some(serde_json::json!({"path": "/nonexistent/brickide/ws/999"})),
+        )
+        .expect("POST /workspace/open invalid");
+    assert!(
+        err_html.contains(r#"data-modal="error""#),
+        "invalid workspace path must render error fragment: {err_html}"
+    );
+
+    // 4. POST /workspace/open with valid path switches workspace and clears modal
+    let ok_html = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/workspace/open",
+            Some(serde_json::json!({"path": ws2.path.display().to_string()})),
+        )
+        .expect("POST /workspace/open valid");
+    assert!(
+        ok_html.trim().is_empty(),
+        "successful workspace open must clear modal: {ok_html}"
+    );
+
+    // 5. Status bar displays active workspace path
+    let status_bar = state
+        .handle_htmx_request("GET", "/slots/status-bar")
+        .expect("GET /slots/status-bar");
+    assert!(
+        status_bar.contains(&canon2),
+        "status-bar must display active workspace path '{canon2}': {status_bar}"
+    );
+}

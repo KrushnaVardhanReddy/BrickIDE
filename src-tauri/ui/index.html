@@ -28,6 +28,7 @@
           <div class="menu-dropdown" x-show="openMenu === 'file'" x-cloak>
             <button type="button" class="menu-item" x-on:click="newBuffer()">New Buffer</button>
             <button type="button" class="menu-item" x-on:click="openModal('/files/open')">Open File…</button>
+            <button type="button" class="menu-item" x-on:click="openModal('/workspace/open')">Open Folder…</button>
             <button type="button" class="menu-item" x-on:click="save()">Save</button>
             <button type="button" class="menu-item" x-on:click="openModal('/files/save')">Save As…</button>
             <button type="button" class="menu-item" x-on:click="if (activeBufferId) { invoke('dispatch_command', { command: 'core.close_buffer', payload: { buffer_id: activeBufferId } }); } menuOpen = null">Close Buffer</button>

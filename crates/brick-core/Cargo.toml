@@ -13,3 +13,4 @@ thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 wasmi = "0.31.2"
+notify = "6"

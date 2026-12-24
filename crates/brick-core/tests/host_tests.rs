@@ -1282,3 +1282,232 @@ capabilities = ["commands:register"]
         .iter()
         .any(|c| c.command == "cmd.hello"));
 }
+
+#[test]
+fn core_workspace_info_set_workspace_and_open_workspace_folder_semantics() {
+    let host = BrickHost::new();
+
+    // Initially null
+    let info = host
+        .bus()
+        .dispatch_command("core.workspace_info", json!({}))
+        .unwrap();
+    assert_eq!(info["path"], serde_json::Value::Null);
+
+    // Rejects missing or non-directory targets
+    let err = host
+        .bus()
+        .dispatch_command(
+            "core.set_workspace",
+            json!({ "path": "/nonexistent/brickide/path/12345" }),
+        )
+        .unwrap_err();
+    assert!(matches!(err, BrickError::InvalidInput(_)), "got {err:?}");
+
+    let ws1 = Spec003TempWorkspace::new("ws-1");
+    let file_in_ws1 = ws1.path.join("a.txt");
+    std::fs::write(&file_in_ws1, "hello").unwrap();
+    let err = host
+        .bus()
+        .dispatch_command("core.set_workspace", json!({ "path": file_in_ws1 }))
+        .unwrap_err();
+    assert!(matches!(err, BrickError::InvalidInput(_)), "got {err:?}");
+
+    let events = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let events_ref = Arc::clone(&events);
+    host.bus()
+        .subscribe(
+            "test:ws-events",
+            "workspace:*",
+            Arc::new(move |ev| {
+                events_ref
+                    .lock()
+                    .unwrap()
+                    .push((ev.topic.clone(), ev.payload.clone()));
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    let closed_events = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let closed_ref = Arc::clone(&closed_events);
+    host.bus()
+        .subscribe(
+            "test:buf-closed",
+            "buffer:closed",
+            Arc::new(move |ev| {
+                if let Some(id) = ev.payload["buffer_id"].as_u64() {
+                    closed_ref.lock().unwrap().push(id);
+                }
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    // set_workspace canonicalizes, swaps root, keeps buffers open, emits workspace:root_changed
+    let res = host
+        .bus()
+        .dispatch_command("core.set_workspace", json!({ "path": &ws1.path }))
+        .unwrap();
+    let canon1 = std::fs::canonicalize(&ws1.path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(res["path"], canon1);
+    assert_eq!(
+        host.bus()
+            .dispatch_command("core.workspace_info", json!({}))
+            .unwrap()["path"],
+        canon1
+    );
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(t, p)| t == "workspace:root_changed" && p["path"] == canon1));
+
+    // Same-path no-op
+    events.lock().unwrap().clear();
+    host.bus()
+        .dispatch_command("core.set_workspace", json!({ "path": &ws1.path }))
+        .unwrap();
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "same-path set_workspace must be a no-op"
+    );
+
+    // Open a file in ws1
+    host.bus()
+        .dispatch_command("core.open_file", json!({ "path": "a.txt" }))
+        .unwrap();
+    let active_in_ws1 = host.buffers().active_buffer().unwrap().unwrap();
+    assert_eq!(active_in_ws1.path.as_deref(), Some(file_in_ws1.canonicalize().unwrap().as_path()));
+
+    // Switch via open_workspace_folder to ws2 -> closes out-of-root buffer and creates fresh untitled
+    let ws2 = Spec003TempWorkspace::new("ws-2");
+    let canon2 = std::fs::canonicalize(&ws2.path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    host.bus()
+        .dispatch_command("core.open_workspace_folder", json!({ "path": &ws2.path }))
+        .unwrap();
+
+    assert!(closed_events.lock().unwrap().contains(&active_in_ws1.id.as_u64()));
+    let new_active = host
+        .buffers()
+        .active_buffer()
+        .unwrap()
+        .expect("fresh untitled buffer must be created");
+    assert_ne!(new_active.id, active_in_ws1.id);
+    assert!(new_active.path.is_none());
+    assert_eq!(
+        host.bus()
+            .dispatch_command("core.workspace_info", json!({}))
+            .unwrap()["path"],
+        canon2
+    );
+}
+
+#[test]
+fn workspace_watcher_emits_file_events_buffer_stale_and_suppresses_noise_dirs() {
+    let ws = Spec003TempWorkspace::new("watcher");
+    let existing = ws.path.join("watched.txt");
+    std::fs::write(&existing, "initial").unwrap();
+    std::fs::create_dir_all(ws.path.join("target")).unwrap();
+
+    let host = BrickHost::with_workspace(&ws.path);
+    host.watch_workspace().unwrap();
+
+    // Open watched.txt as a clean buffer
+    host.bus()
+        .dispatch_command("core.open_file", json!({ "path": "watched.txt" }))
+        .unwrap();
+    let buf_snap = host.buffers().active_buffer().unwrap().unwrap();
+
+    let ws_events = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let ws_ref = Arc::clone(&ws_events);
+    host.bus()
+        .subscribe(
+            "test:watch-ws",
+            "workspace:*",
+            Arc::new(move |ev| {
+                ws_ref
+                    .lock()
+                    .unwrap()
+                    .push((ev.topic.clone(), ev.payload.clone()));
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    let stale_events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let stale_ref = Arc::clone(&stale_events);
+    host.bus()
+        .subscribe(
+            "test:watch-stale",
+            "buffer:stale",
+            Arc::new(move |ev| {
+                stale_ref.lock().unwrap().push(ev.payload.clone());
+                Ok(())
+            }),
+        )
+        .unwrap();
+
+    // Create, modify, delete, and noise-dir write
+    let created_path = ws.path.join("created.txt");
+    std::fs::write(&created_path, "new").unwrap();
+    std::fs::write(&existing, "modified on disk").unwrap();
+    std::fs::write(ws.path.join("target/ignored.txt"), "noise").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    std::fs::remove_file(&created_path).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let has_created = ws_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, p)| t == "workspace:file_created" && p["path"] == "created.txt");
+        let has_changed = ws_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, p)| t == "workspace:file_changed" && p["path"] == "watched.txt");
+        let has_deleted = ws_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, p)| t == "workspace:file_deleted" && p["path"] == "created.txt");
+        let has_stale = stale_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p["buffer_id"] == buf_snap.id.as_u64() && p["path"] == "watched.txt");
+        if has_created && has_changed && has_deleted && has_stale {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for watcher events; ws_events={:?}, stale_events={:?}",
+                ws_events.lock().unwrap(),
+                stale_events.lock().unwrap()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // Noise dir must be suppressed
+    assert!(
+        !ws_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, p)| p["path"].as_str().unwrap_or("").contains("target/")),
+        "noise dir events must be suppressed"
+    );
+
+    // Clean buffer must NOT be auto-reloaded
+    let current = host.buffers().get(buf_snap.id).unwrap();
+    assert_eq!(current.content, "initial");
+}

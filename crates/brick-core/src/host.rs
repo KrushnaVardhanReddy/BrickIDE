@@ -5,10 +5,12 @@ use brick_sdk::{
     BrickContext, BrickError, BrickExtension, BrickManifest, BufferId, BufferSnapshot, Capability,
     FsEntry, SubscriptionId, TextEdit, UiSlot,
 };
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{mpsc, Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 /// Maximum file size (1 MiB) allowed for `fs_read_file` and `core.open_file`.
 pub const MAX_FS_READ_BYTES: usize = 1024 * 1024;
@@ -192,6 +194,21 @@ impl CoreBrickContext {
     }
 }
 
+struct WorkspaceWatcher {
+    _watcher: RecommendedWatcher,
+    stop_tx: mpsc::Sender<()>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WorkspaceWatcher {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(());
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Coordinates the three core subsystems and manages Brick lifecycles.
 pub struct BrickHost {
     buffers: Arc<BufferManager>,
@@ -199,6 +216,7 @@ pub struct BrickHost {
     slots: Arc<SlotManager>,
     workspace_root: RwLock<Option<PathBuf>>,
     bricks: RwLock<HashMap<String, LoadedBrick>>,
+    watcher: Mutex<Option<WorkspaceWatcher>>,
 }
 
 impl BrickHost {
@@ -223,6 +241,7 @@ impl BrickHost {
             slots,
             workspace_root: RwLock::new(workspace_root),
             bricks: RwLock::new(HashMap::new()),
+            watcher: Mutex::new(None),
         });
 
         let host_weak = Arc::downgrade(&host);
@@ -443,6 +462,46 @@ impl BrickHost {
             }),
         );
 
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.workspace_info",
+            Arc::new(move |_cmd, _payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let path = host
+                    .workspace_root()
+                    .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+                    .map(|p| p.to_string_lossy().into_owned());
+                Ok(json!({ "path": path }))
+            }),
+        );
+
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.set_workspace",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                host.swap_workspace_command(payload, false)
+            }),
+        );
+
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.open_workspace_folder",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                host.swap_workspace_command(payload, true)
+            }),
+        );
+
         host
     }
 
@@ -458,6 +517,215 @@ impl BrickHost {
             .workspace_root
             .write()
             .expect("workspace_root lock poisoned") = workspace_root;
+    }
+
+    fn swap_workspace_command(
+        self: &Arc<Self>,
+        payload: serde_json::Value,
+        close_out_of_root: bool,
+    ) -> Result<serde_json::Value, BrickError> {
+        let raw_path = payload["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BrickError::InvalidInput("workspace command requires non-empty 'path'".into())
+            })?;
+        let target = PathBuf::from(raw_path);
+        let canon = std::fs::canonicalize(&target).map_err(|err| {
+            BrickError::InvalidInput(format!(
+                "invalid workspace path '{}': {err}",
+                target.display()
+            ))
+        })?;
+        if !canon.is_dir() {
+            return Err(BrickError::InvalidInput(format!(
+                "workspace path '{}' is not a directory",
+                canon.display()
+            )));
+        }
+
+        let canon_str = canon.to_string_lossy().into_owned();
+        let current_canon = self
+            .workspace_root()
+            .and_then(|p| std::fs::canonicalize(&p).ok());
+        if current_canon.as_ref() == Some(&canon) {
+            return Ok(json!({ "path": canon_str }));
+        }
+
+        self.set_workspace_root(Some(canon.clone()));
+
+        let had_watcher = self
+            .watcher
+            .lock()
+            .expect("watcher lock poisoned")
+            .is_some();
+        if had_watcher {
+            if let Err(err) = self.watch_workspace() {
+                let _ = self.bus.publish(
+                    "core",
+                    "brick:error",
+                    json!({
+                        "source": "core",
+                        "message": format!("failed to restart workspace watcher: {err}"),
+                    }),
+                );
+            }
+        }
+
+        if close_out_of_root {
+            let active_id = self.buffers.active_buffer()?.map(|b| b.id);
+            let mut closed_active = false;
+            for buf in self.buffers.list() {
+                if let Some(buf_path) = &buf.path {
+                    let in_new_root = std::fs::canonicalize(buf_path)
+                        .unwrap_or_else(|_| buf_path.clone())
+                        .starts_with(&canon);
+                    if !in_new_root {
+                        let _ = self.buffers.close(buf.id);
+                        if Some(buf.id) == active_id {
+                            closed_active = true;
+                        }
+                    }
+                }
+            }
+            if closed_active {
+                let _ = self.buffers.create_untitled("");
+            }
+        }
+
+        let _ = self.bus.publish(
+            "core",
+            "workspace:root_changed",
+            json!({ "path": canon_str }),
+        );
+
+        Ok(json!({ "path": canon_str }))
+    }
+
+    /// Starts (or restarts) a debounced recursive file watcher on the current workspace root.
+    pub fn watch_workspace(self: &Arc<Self>) -> Result<(), BrickError> {
+        let Some(root) = self.workspace_root() else {
+            *self.watcher.lock().expect("watcher lock poisoned") = None;
+            return Ok(());
+        };
+        let canon_root = std::fs::canonicalize(&root).map_err(|err| {
+            BrickError::InvalidInput(format!("failed to canonicalize workspace root: {err}"))
+        })?;
+
+        let (event_tx, event_rx) = mpsc::channel::<notify::Result<notify::Event>>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        let mut watcher = notify::recommended_watcher(move |res| {
+            let _ = event_tx.send(res);
+        })
+        .map_err(|err| BrickError::Internal(format!("failed to create file watcher: {err}")))?;
+
+        watcher
+            .watch(&canon_root, RecursiveMode::Recursive)
+            .map_err(|err| BrickError::Internal(format!("failed to watch workspace: {err}")))?;
+
+        let host_weak = Arc::downgrade(self);
+        let root_for_thread = canon_root.clone();
+        let join_handle = std::thread::Builder::new()
+            .name("brick-workspace-watcher".to_string())
+            .spawn(move || {
+                let debounce = Duration::from_millis(150);
+                loop {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    let first = match event_rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(ev) => ev,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+
+                    let mut batch = vec![first];
+                    let deadline = Instant::now() + debounce;
+                    loop {
+                        if stop_rx.try_recv().is_ok() {
+                            return;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match event_rx.recv_timeout(remaining) {
+                            Ok(ev) => batch.push(ev),
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+
+                    let Some(host) = host_weak.upgrade() else {
+                        break;
+                    };
+
+                    let mut pending: HashMap<String, &'static str> = HashMap::new();
+                    for item in batch {
+                        let Ok(ev) = item else {
+                            continue;
+                        };
+                        let topic = match ev.kind {
+                            EventKind::Create(_) => "workspace:file_created",
+                            EventKind::Remove(_) => "workspace:file_deleted",
+                            EventKind::Modify(_) => "workspace:file_changed",
+                            _ => continue,
+                        };
+                        for path in ev.paths {
+                            let Ok(rel) = path.strip_prefix(&root_for_thread) else {
+                                continue;
+                            };
+                            if rel.as_os_str().is_empty() || is_ignored_watch_path(rel) {
+                                continue;
+                            }
+                            let rel_str = rel.to_string_lossy().replace('\\', "/");
+                            if !(topic == "workspace:file_changed"
+                                && pending.get(&rel_str) == Some(&"workspace:file_created"))
+                            {
+                                pending.insert(rel_str, topic);
+                            }
+                        }
+                    }
+
+                    for (rel_str, topic) in pending {
+                        let _ = host
+                            .bus
+                            .publish("core", topic, json!({ "path": rel_str }));
+                        if topic == "workspace:file_changed" {
+                            let abs_path = root_for_thread.join(&rel_str);
+                            for buf in host.buffers.list() {
+                                if !buf.is_dirty {
+                                    if let Some(buf_path) = &buf.path {
+                                        if buf_path == &abs_path {
+                                            let _ = host.bus.publish(
+                                                "core",
+                                                "buffer:stale",
+                                                json!({
+                                                    "buffer_id": buf.id.as_u64(),
+                                                    "path": rel_str,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|err| {
+                BrickError::Internal(format!("failed to spawn watcher thread: {err}"))
+            })?;
+
+        let new_watcher = WorkspaceWatcher {
+            _watcher: watcher,
+            stop_tx,
+            join_handle: Some(join_handle),
+        };
+        *self.watcher.lock().expect("watcher lock poisoned") = Some(new_watcher);
+        Ok(())
     }
     /// Lists workspace-relative file paths via a bounded recursive walk, skipping noise directories.
     pub fn list_workspace_files(&self) -> Vec<String> {
@@ -1094,4 +1362,14 @@ pub(crate) fn validate_relative_subpath(
     }
 
     Ok(())
+}
+
+fn is_ignored_watch_path(rel: &Path) -> bool {
+    rel.components().any(|c| match c {
+        Component::Normal(name) => {
+            let s = name.to_string_lossy();
+            WORKSPACE_LIST_SKIP_DIRS.contains(&s.as_ref())
+        }
+        _ => false,
+    })
 }
