@@ -49,6 +49,15 @@ struct SubscriptionEntry {
     internal: bool,
 }
 
+/// Metadata about a command registered on the [`EventCommandBus`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CommandInfo {
+    /// Registered command name.
+    pub command: String,
+    /// Owning brick id, or `"core"` for core-owned commands.
+    pub owner: String,
+}
+
 #[derive(Clone)]
 struct CommandEntry {
     owner_id: String,
@@ -301,6 +310,22 @@ impl EventCommandBus {
             .values()
             .filter(|entry| !entry.internal)
             .count()
+    }
+
+    /// Returns all registered commands with their owners, sorted by command name.
+    pub fn registered_commands(&self) -> Vec<CommandInfo> {
+        let mut list: Vec<CommandInfo> = self
+            .commands
+            .read()
+            .expect("commands lock poisoned")
+            .iter()
+            .map(|(command, entry)| CommandInfo {
+                command: command.clone(),
+                owner: entry.owner_id.clone(),
+            })
+            .collect();
+        list.sort_by(|a, b| a.command.cmp(&b.command));
+        list
     }
 }
 

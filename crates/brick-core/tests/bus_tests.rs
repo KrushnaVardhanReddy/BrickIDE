@@ -1,4 +1,4 @@
-use brick_core::bus::EventCommandBus;
+use brick_core::bus::{CommandInfo, EventCommandBus};
 use brick_sdk::BrickError;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -146,4 +146,48 @@ fn cleanup_on_unload_removes_subscriptions_and_commands() {
         bus.dispatch_command("temp.ping", json!({})),
         Err(BrickError::NotFound(_))
     ));
+}
+
+#[test]
+fn registered_commands_returns_sorted_unique_owners_across_unload_cycles() {
+    let bus = EventCommandBus::new();
+    bus.register_command("core", "core.save_file", Arc::new(|_, _| Ok(json!({}))))
+        .unwrap();
+    bus.register_command("@test/b", "b.cmd", Arc::new(|_, _| Ok(json!({}))))
+        .unwrap();
+    bus.register_command("@test/a", "a.cmd", Arc::new(|_, _| Ok(json!({}))))
+        .unwrap();
+
+    assert_eq!(
+        bus.registered_commands(),
+        vec![
+            CommandInfo {
+                command: "a.cmd".into(),
+                owner: "@test/a".into()
+            },
+            CommandInfo {
+                command: "b.cmd".into(),
+                owner: "@test/b".into()
+            },
+            CommandInfo {
+                command: "core.save_file".into(),
+                owner: "core".into()
+            },
+        ]
+    );
+
+    bus.remove_brick("@test/a");
+    assert_eq!(
+        bus.registered_commands(),
+        vec![
+            CommandInfo {
+                command: "b.cmd".into(),
+                owner: "@test/b".into()
+            },
+            CommandInfo {
+                command: "core.save_file".into(),
+                owner: "core".into()
+            },
+        ]
+    );
 }

@@ -775,6 +775,9 @@ impl AppState {
             if clean_path == "/files/close" {
                 return Ok(String::new());
             }
+            if clean_path == "/palette" {
+                return Ok(self.render_palette_fragment());
+            }
         }
 
         if method == "POST" {
@@ -851,9 +854,20 @@ impl AppState {
                 let _ = self.set_brick_slot(id, slot)?;
                 return Ok(self.render_brick_manager_fragment());
             }
+            if clean_path == "/palette/close" {
+                return Ok(String::new());
+            }
             if let Some(command) = clean_path.strip_prefix("/commands/") {
-                let _ = self.dispatch_command(command, payload)?;
-                return self.render_slot(UiSlot::LeftSidebar);
+                let from_palette =
+                    payload.get("_source").and_then(|v| v.as_str()) == Some("palette");
+                return match self.dispatch_command(command, payload) {
+                    Ok(_) if from_palette => Ok(String::new()),
+                    Ok(_) => self.render_slot(UiSlot::LeftSidebar),
+                    Err(err) if from_palette => {
+                        Ok(self.render_palette_error_fragment(command, &err))
+                    }
+                    Err(err) => Err(err),
+                };
             }
         }
 
@@ -869,6 +883,100 @@ impl AppState {
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// Renders the Command Palette overlay (registered commands + workspace files).
+    fn render_palette_fragment(&self) -> String {
+        const CAP: usize = 50;
+        let commands = self.inner.host.bus().registered_commands();
+        let files = self.inner.host.list_workspace_files();
+        let total = commands.len() + files.len();
+
+        let mut rows = String::new();
+        for (idx, info) in commands.iter().enumerate() {
+            let escaped_cmd = escape_html(&info.command);
+            let escaped_owner = escape_html(&info.owner);
+            let cmd_js = escape_html(
+                &serde_json::to_string(&info.command).unwrap_or_else(|_| "\"\"".into()),
+            );
+            rows.push_str(&format!(
+                "<button type=\"button\" class=\"btn-ghost palette-row\" \
+hx-post=\"/commands/{escaped_cmd}\" \
+hx-vals='{{\"_source\":\"palette\"}}' \
+hx-target=\"#slot-command-palette-host\" \
+hx-swap=\"innerHTML\" \
+x-show=\"matches({cmd_js}, {idx})\" \
+style=\"display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:0.35rem 0.5rem;\">\
+<span>{escaped_cmd}</span>\
+<span style=\"font-size:0.7rem;opacity:0.7;\">{escaped_owner}</span>\
+</button>"
+            ));
+        }
+
+        for (f_idx, path) in files.iter().enumerate() {
+            let idx = commands.len() + f_idx;
+            let escaped_path = escape_html(path);
+            let path_js =
+                escape_html(&serde_json::to_string(path).unwrap_or_else(|_| "\"\"".into()));
+            let vals_json = serde_json::to_string(&json!({ "path": path })).unwrap_or_default();
+            let escaped_vals = escape_html(&vals_json);
+            rows.push_str(&format!(
+                "<button type=\"button\" class=\"btn-ghost palette-row\" \
+hx-post=\"/files/open\" \
+hx-vals=\"{escaped_vals}\" \
+hx-target=\"#slot-command-palette-host\" \
+hx-swap=\"innerHTML\" \
+x-show=\"matches({path_js}, {idx})\" \
+style=\"display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;padding:0.35rem 0.5rem;\">\
+<span>{escaped_path}</span>\
+<span style=\"font-size:0.7rem;opacity:0.7;\">file</span>\
+</button>"
+            ));
+        }
+
+        let more_hint = if total > CAP {
+            format!(
+                "<div x-show=\"query.trim() === ''\" style=\"font-size:0.72rem;opacity:0.7;padding:0.25rem 0.5rem;\">… more ({} total)</div>",
+                total
+            )
+        } else {
+            String::new()
+        };
+
+        format!(
+            "<div class=\"palette-card\" \
+x-data=\"{{ query: '', matches(text, idx) {{ const q = this.query.trim().toLowerCase(); if (!q) return idx < {CAP}; let ti = 0; const t = text.toLowerCase(); for (let qi = 0; qi < q.length; qi++) {{ ti = t.indexOf(q[qi], ti); if (ti === -1) return false; ti++; }} return true; }} }}\" \
+style=\"position:fixed;inset:0;z-index:45;display:flex;align-items:flex-start;justify-content:center;padding-top:4rem;background:rgba(0,0,0,0.45);\" \
+@click.self=\"htmx.ajax('POST', '/palette/close', {{ target: '#slot-command-palette-host', swap: 'innerHTML' }})\">\
+<div style=\"width:min(560px, 92vw);max-height:70vh;display:flex;flex-direction:column;background:var(--bg-surface, #1e1e2e);border:1px solid var(--border, #313244);border-radius:8px;padding:0.65rem;box-shadow:0 12px 32px rgba(0,0,0,0.45);\">\
+<div style=\"display:flex;gap:0.4rem;align-items:center;margin-bottom:0.45rem;\">\
+<input id=\"palette-filter-input\" type=\"text\" x-model=\"query\" autofocus \
+placeholder=\"Type a command or file...\" \
+@keydown.enter.prevent=\"const btn = $el.closest('.palette-card').querySelector('.palette-row:not([style*=\\\"display: none\\\"])'); if (btn) btn.click();\" \
+style=\"flex:1;padding:0.4rem 0.55rem;background:var(--bg-base, #11111b);color:inherit;border:1px solid var(--border, #313244);border-radius:4px;\" />\
+<button type=\"button\" class=\"btn-ghost\" hx-post=\"/palette/close\" hx-target=\"#slot-command-palette-host\" hx-swap=\"innerHTML\">Esc</button>\
+</div>\
+<div style=\"overflow-y:auto;display:flex;flex-direction:column;gap:0.15rem;\">{rows}{more_hint}</div>\
+</div>\
+</div>"
+        )
+    }
+
+    /// Renders an error fragment inside the palette host without closing it.
+    fn render_palette_error_fragment(&self, command: &str, err: &str) -> String {
+        let escaped_cmd = escape_html(command);
+        let escaped_err = escape_html(err);
+        format!(
+            "<div class=\"palette-card\" style=\"position:fixed;inset:0;z-index:45;display:flex;align-items:flex-start;justify-content:center;padding-top:4rem;background:rgba(0,0,0,0.45);\">\
+<div style=\"width:min(560px, 92vw);background:var(--bg-surface, #1e1e2e);border:1px solid #f38ba8;border-radius:8px;padding:0.85rem;\">\
+<div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:0.4rem;\">\
+<strong>Command failed: {escaped_cmd}</strong>\
+<button type=\"button\" class=\"btn-ghost\" hx-post=\"/palette/close\" hx-target=\"#slot-command-palette-host\" hx-swap=\"innerHTML\">Close</button>\
+</div>\
+<p style=\"margin:0;color:#f38ba8;font-size:0.85rem;\">{escaped_err}</p>\
+</div>\
+</div>"
+        )
     }
 
     /// Renders the workspace file picker modal body for the Open File flow.

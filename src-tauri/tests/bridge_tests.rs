@@ -1088,3 +1088,81 @@ fn ui_index_html_exposes_tab_strip_and_close_revert_menu_entries() {
         );
     }
 }
+
+#[test]
+fn htmx_palette_routes_list_commands_and_files_close_and_handle_errors() {
+    let ws = TempWorkspace::new("palette");
+    std::fs::write(ws.path.join("hello.rs"), "fn main() {}\n").unwrap();
+
+    let state = AppState::with_workspace(&ws.path);
+
+    let html = state
+        .handle_htmx_request("GET", "/palette")
+        .expect("GET /palette should succeed");
+    assert!(
+        html.contains("core.save_file") && html.contains("core.open_file"),
+        "palette must list core commands"
+    );
+    assert!(
+        html.contains("hx-post=\"/commands/core.save_file\""),
+        "palette entries must use hx-post=/commands/<command>"
+    );
+    assert!(
+        html.contains("hx-target=\"#slot-command-palette-host\""),
+        "palette entries must target #slot-command-palette-host"
+    );
+    assert!(
+        html.contains("hello.rs"),
+        "palette must include workspace files for quick open"
+    );
+
+    let closed = state
+        .handle_htmx_request("POST", "/palette/close")
+        .expect("POST /palette/close should succeed");
+    assert!(closed.is_empty(), "POST /palette/close must return empty");
+
+    let ok_exec = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/commands/core.list_buffers",
+            Some(json!({ "_source": "palette" })),
+        )
+        .expect("palette command dispatch should succeed");
+    assert!(
+        ok_exec.is_empty(),
+        "successful palette command dispatch must clear palette"
+    );
+
+    let err_exec = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/commands/nonexistent.cmd",
+            Some(json!({ "_source": "palette" })),
+        )
+        .expect("palette command failure should render error fragment");
+    assert!(
+        err_exec.contains("nonexistent.cmd"),
+        "palette error fragment must name the failed command"
+    );
+}
+
+#[test]
+fn ui_index_html_exposes_command_palette_and_core_keybindings() {
+    let html = include_str!("../ui/index.html");
+    for needle in [
+        "slot-command-palette-host",
+        "/palette",
+        "/palette/close",
+        "Escape",
+        "core.save_file",
+        "core.close_buffer",
+        "/files/open",
+        "toggleLeftSidebar",
+        "toggleBottomPanel",
+    ] {
+        assert!(
+            html.contains(needle),
+            "ui/index.html must contain '{needle}' for spec 005"
+        );
+    }
+}

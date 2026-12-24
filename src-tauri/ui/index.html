@@ -678,6 +678,8 @@
         isDirty: false,
         showEvents: true,
         showBricks: true,
+        showLeftSidebar: true,
+        showBottomPanel: true,
         openMenu: null,
         bricks: [],
         async init() {
@@ -693,8 +695,60 @@
 
           window.addEventListener("keydown", (evt) => {
             if (evt.key === "Escape") {
+              evt.preventDefault();
               this.openMenu = null;
               this.clearModal();
+              this.closePalette();
+              return;
+            }
+            const mod = evt.ctrlKey || evt.metaKey;
+            if (!mod) return;
+            const key = evt.key.toLowerCase();
+            if (key === "p") {
+              evt.preventDefault();
+              this.openPalette();
+            } else if (key === "s") {
+              evt.preventDefault();
+              if (this.bufferPath) {
+                htmx.ajax("POST", "/commands/core.save_file", {
+                  target: "#slot-left-sidebar-host",
+                  swap: "innerHTML",
+                  values: { buffer_id: this.bufferId },
+                });
+              } else {
+                htmx.ajax("GET", "/files/save", {
+                  target: "#slot-modal-host",
+                  swap: "innerHTML",
+                });
+              }
+            } else if (key === "o") {
+              evt.preventDefault();
+              this.closePalette();
+              htmx.ajax("GET", "/files/open", {
+                target: "#slot-modal-host",
+                swap: "innerHTML",
+              });
+            } else if (key === "w") {
+              evt.preventDefault();
+              if (this.bufferId) {
+                htmx.ajax("POST", "/commands/core.close_buffer", {
+                  target: "#slot-left-sidebar-host",
+                  swap: "innerHTML",
+                  values: { buffer_id: this.bufferId },
+                });
+              }
+            } else if (key === "b") {
+              evt.preventDefault();
+              this.toggleLeftSidebar();
+            } else if (evt.key === "`") {
+              evt.preventDefault();
+              this.toggleBottomPanel();
+            } else if (key === "z" && evt.shiftKey) {
+              evt.preventDefault();
+              this.redo();
+            } else if (key === "z") {
+              evt.preventDefault();
+              this.undo();
             }
           });
 
@@ -764,6 +818,35 @@
           } catch (err) {
             console.error("Failed to load modal fragment:", err);
           }
+        },
+        openPalette() {
+          this.openMenu = null;
+          this.clearModal();
+          if (window.htmx) {
+            window.htmx.ajax("GET", "/palette", {
+              target: "#slot-command-palette-host",
+              swap: "innerHTML",
+            });
+          }
+        },
+        closePalette() {
+          const host = document.getElementById("slot-command-palette-host");
+          if (host && host.innerHTML.trim() !== "" && window.htmx) {
+            window.htmx.ajax("POST", "/palette/close", {
+              target: "#slot-command-palette-host",
+              swap: "innerHTML",
+            });
+          }
+        },
+        toggleLeftSidebar() {
+          this.showLeftSidebar = !this.showLeftSidebar;
+          const el = document.getElementById("slot-left-sidebar-host");
+          if (el) el.style.display = this.showLeftSidebar ? "" : "none";
+        },
+        toggleBottomPanel() {
+          this.showBottomPanel = !this.showBottomPanel;
+          const el = document.getElementById("slot-bottom-panel-host");
+          if (el) el.style.display = this.showBottomPanel ? "" : "none";
         },
         async clearModal() {
           const host = document.querySelector("#slot-modal-host");

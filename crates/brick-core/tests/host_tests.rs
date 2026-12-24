@@ -1215,3 +1215,65 @@ fn core_save_file_rejects_oversize_and_respects_explicit_buffer_id_and_event_fie
         .expect_err("expected oversize save rejection");
     assert!(matches!(err, BrickError::InvalidInput(_)));
 }
+
+#[test]
+fn host_registered_commands_lists_core_and_brick_commands_without_duplicates() {
+    let host = BrickHost::new();
+    let cmds = host.bus().registered_commands();
+    for expected in [
+        "core.open_file",
+        "core.save_file",
+        "core.list_buffers",
+        "core.close_buffer",
+        "core.revert_buffer",
+    ] {
+        let info = cmds
+            .iter()
+            .find(|c| c.command == expected)
+            .unwrap_or_else(|| panic!("missing core command {expected}"));
+        assert_eq!(info.owner, "core");
+    }
+
+    // Load a brick registering a command, verify it appears, unload and verify it disappears.
+    struct CmdBrick;
+    impl BrickExtension for CmdBrick {
+        fn id(&self) -> &str {
+            "@test/cmd-brick"
+        }
+        fn on_load(&self, ctx: &dyn BrickContext) -> Result<(), BrickError> {
+            ctx.register_command("cmd.hello")?;
+            Ok(())
+        }
+    }
+
+    let manifest = brick_sdk::BrickManifest::from_toml(
+        r#"
+[brick]
+id = "@test/cmd-brick"
+name = "Cmd Brick"
+version = "0.1.0"
+tier = "wasm"
+
+[permissions]
+capabilities = ["commands:register"]
+"#,
+    )
+    .unwrap();
+    host.load_brick(manifest, Arc::new(CmdBrick)).unwrap();
+    let cmds = host.bus().registered_commands();
+    assert!(cmds
+        .iter()
+        .any(|c| c.command == "cmd.hello" && c.owner == "@test/cmd-brick"));
+    // Sorted and no duplicates
+    let mut names: Vec<&str> = cmds.iter().map(|c| c.command.as_str()).collect();
+    let len_before = names.len();
+    names.dedup();
+    assert_eq!(names.len(), len_before);
+
+    host.unload_brick("@test/cmd-brick").unwrap();
+    assert!(!host
+        .bus()
+        .registered_commands()
+        .iter()
+        .any(|c| c.command == "cmd.hello"));
+}
