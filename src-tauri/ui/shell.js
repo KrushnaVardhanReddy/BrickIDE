@@ -33,8 +33,8 @@
           !path.startsWith("/commands/") &&
           !path.startsWith("/bricks") &&
           !path.startsWith("/files/") &&
-          path !== "/events" &&
-          path !== "/buffers/active"
+          !path.startsWith("/buffers") &&
+          path !== "/events"
         ) {
           return;
         }
@@ -81,6 +81,107 @@
         mainEditorOccupied: false,
         mainEditorFallback: false,
         bricks: [],
+        get isFileMenuOpen() {
+          return this.openMenu === "file";
+        },
+        get isEditMenuOpen() {
+          return this.openMenu === "edit";
+        },
+        get isViewMenuOpen() {
+          return this.openMenu === "view";
+        },
+        get fileMenuExpanded() {
+          return this.openMenu === "file" ? "true" : "false";
+        },
+        get editMenuExpanded() {
+          return this.openMenu === "edit" ? "true" : "false";
+        },
+        get viewMenuExpanded() {
+          return this.openMenu === "view" ? "true" : "false";
+        },
+        get fileMenuLabel() {
+          return this.openMenu === "file" ? "File ▾" : "File";
+        },
+        get editMenuLabel() {
+          return this.openMenu === "edit" ? "Edit ▾" : "Edit";
+        },
+        get viewMenuLabel() {
+          return this.openMenu === "view" ? "View ▾" : "View";
+        },
+        get brickManagerMenuLabel() {
+          return this.showBricks ? "Hide Brick Manager" : "Show Brick Manager";
+        },
+        get eventBusMenuLabel() {
+          return this.showEvents ? "Hide Event Bus" : "Show Event Bus";
+        },
+        get bricksButtonClass() {
+          return this.showBricks ? "active" : "";
+        },
+        get hasNoBricks() {
+          return this.bricks.length === 0;
+        },
+        get showFallbackEditor() {
+          return !this.mainEditorOccupied || this.mainEditorFallback;
+        },
+        get bufferIdLabel() {
+          return this.bufferId ?? "-";
+        },
+        get dirtyLabel() {
+          return this.isDirty ? "Modified" : "Saved";
+        },
+        closeMenu() {
+          this.openMenu = null;
+        },
+        toggleBricks() {
+          this.showBricks = !this.showBricks;
+        },
+        hideBricks() {
+          this.showBricks = false;
+        },
+        toggleEvents() {
+          this.showEvents = !this.showEvents;
+        },
+        brickBadgeClass(b) {
+          return b.loaded ? "badge-clean" : "badge-dirty";
+        },
+        brickSlotValue(b) {
+          return b.slot_override || "";
+        },
+        onBrickSlotChange(b, evt) {
+          this.changeBrickSlot(b.id, evt.target.value);
+        },
+        brickDefaultSlotLabel(b) {
+          return "Default (" + (b.default_slot || "Headless") + ")";
+        },
+        brickToggleButtonClass(b) {
+          return b.loaded ? "btn-ghost" : "btn-primary";
+        },
+        isBrickToggleDisabled(b) {
+          return !b.enabled || Boolean(b.error);
+        },
+        brickToggleLabel(b) {
+          return b.loaded ? "Unload" : "Load";
+        },
+        closeActiveBuffer() {
+          this.openMenu = null;
+          if (this.bufferId) {
+            htmx.ajax("POST", "/commands/core.close_buffer", {
+              target: "#slot-left-sidebar-host",
+              swap: "innerHTML",
+              values: { buffer_id: this.bufferId },
+            });
+          }
+        },
+        revertActiveBuffer() {
+          this.openMenu = null;
+          if (this.bufferId) {
+            htmx.ajax("POST", "/commands/core.revert_buffer", {
+              target: "#slot-left-sidebar-host",
+              swap: "innerHTML",
+              values: { buffer_id: this.bufferId },
+            });
+          }
+        },
         async init() {
           const tauri = window.__TAURI__;
           if (!tauri || !tauri.core) return;

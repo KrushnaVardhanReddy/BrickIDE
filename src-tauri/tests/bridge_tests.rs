@@ -491,7 +491,7 @@ fn ui_index_html_uses_htmx_and_alpine_without_node_pipeline() {
     assert!(html.contains("/slots/command-palette"));
     assert!(html.contains("/slots/modal"));
     assert!(!html.contains("brick-manager-htmx-sync"));
-    assert!(html.contains("/buffers/active"));
+    assert!(html.contains("/buffers"));
     assert!(html.contains("list_bricks") || html.contains("/bricks"));
 }
 
@@ -1087,12 +1087,13 @@ fn ui_index_html_exposes_tab_strip_and_close_revert_menu_entries() {
         html.contains("Revert Buffer"),
         "File menu must include Revert Buffer"
     );
+    let shell_js = include_str!("../ui/shell.js");
     assert!(
-        html.contains("core.close_buffer"),
+        html.contains("closeActiveBuffer") && shell_js.contains("core.close_buffer"),
         "Close Buffer must dispatch core.close_buffer"
     );
     assert!(
-        html.contains("core.revert_buffer"),
+        html.contains("revertActiveBuffer") && shell_js.contains("core.revert_buffer"),
         "Revert Buffer must dispatch core.revert_buffer"
     );
     for topic in [
@@ -1296,9 +1297,10 @@ fn editor_codemirror_island_mounts_into_main_editor_and_restores_fallback() {
 
     // 5. Shell index.html hides fallback textarea when MainEditor slot is occupied
     let index_html = include_str!("../ui/index.html");
+    let shell_js = include_str!("../ui/shell.js");
     assert!(
-        index_html.contains("mainEditorOccupied"),
-        "index.html must toggle fallback textarea visibility via mainEditorOccupied"
+        index_html.contains("showFallbackEditor") && shell_js.contains("mainEditorOccupied"),
+        "index.html must toggle fallback textarea visibility via showFallbackEditor/mainEditorOccupied"
     );
 }
 
