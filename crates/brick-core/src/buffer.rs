@@ -406,13 +406,30 @@ impl BufferManager {
             .active_buffer
     }
 
-    /// Sets the active buffer to `id`.
+    /// Sets the active buffer to `id`, emitting `buffer:active_changed` when the active buffer changes.
     pub fn set_active_buffer(&self, id: BufferId) -> Result<(), BrickError> {
-        let mut inner = self.inner.write().expect("buffer lock poisoned");
-        if !inner.buffers.contains_key(&id) {
-            return Err(BrickError::NotFound(format!("buffer {id} not found")));
+        let (changed, path_str) = {
+            let mut inner = self.inner.write().expect("buffer lock poisoned");
+            let buf = inner
+                .buffers
+                .get(&id)
+                .ok_or_else(|| BrickError::NotFound(format!("buffer {id} not found")))?;
+            let path_str = buf.path().map(|p| p.to_string_lossy().into_owned());
+            let changed = inner.active_buffer != Some(id);
+            inner.active_buffer = Some(id);
+            (changed, path_str)
+        };
+        if changed {
+            // Activation already mutated state; a bus publish failure must not surface as a
+            // failed activation, so the emission is best-effort here.
+            let _ = self.emit(
+                "buffer:active_changed",
+                json!({
+                    "buffer_id": id.as_u64(),
+                    "path": path_str,
+                }),
+            );
         }
-        inner.active_buffer = Some(id);
         Ok(())
     }
 
@@ -526,15 +543,24 @@ impl BufferManager {
 
     /// Closes buffer `id`, updates the active buffer if needed, and emits `buffer:closed`.
     pub fn close(&self, id: BufferId) -> Result<(), BrickError> {
-        {
+        let (fallback_id, fallback_path) = {
             let mut inner = self.inner.write().expect("buffer lock poisoned");
             if inner.buffers.remove(&id).is_none() {
                 return Err(BrickError::NotFound(format!("buffer {id} not found")));
             }
+            let mut fallback = (None, None);
             if inner.active_buffer == Some(id) {
-                inner.active_buffer = inner.buffers.keys().copied().min();
+                let new_active = inner.buffers.keys().copied().min();
+                inner.active_buffer = new_active;
+                fallback = (
+                    new_active,
+                    new_active
+                        .and_then(|nid| inner.buffers.get(&nid))
+                        .and_then(|buf| buf.path().map(|p| p.to_string_lossy().into_owned())),
+                );
             }
-        }
+            fallback
+        };
 
         self.emit(
             "buffer:closed",
@@ -542,6 +568,15 @@ impl BufferManager {
                 "buffer_id": id.as_u64(),
             }),
         )?;
+        if let Some(new_id) = fallback_id {
+            self.emit(
+                "buffer:active_changed",
+                json!({
+                    "buffer_id": new_id.as_u64(),
+                    "path": fallback_path,
+                }),
+            )?;
+        }
         Ok(())
     }
 

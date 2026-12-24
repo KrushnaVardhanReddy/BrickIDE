@@ -734,3 +734,300 @@ capabilities = ["ui:slot"]
     assert!(!rendered.html().contains("stale-target"));
     assert_eq!(*render_calls.lock().unwrap(), 0);
 }
+
+// --- Spec 003: buffer activation event, core.save_file, workspace file listing ---
+
+struct Spec003TempWorkspace {
+    path: PathBuf,
+}
+
+impl Spec003TempWorkspace {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "brickide-spec003-{prefix}-{}-{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("failed to create spec003 temp workspace");
+        Self { path }
+    }
+}
+
+impl Drop for Spec003TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn spec003_collect_topics(host: &BrickHost) -> Arc<Mutex<Vec<String>>> {
+    let topics: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&topics);
+    host.bus()
+        .subscribe(
+            "spec003-recorder",
+            "*",
+            Arc::new(move |event: &BrickEvent| {
+                sink.lock().unwrap().push(event.topic.clone());
+                Ok(())
+            }),
+        )
+        .expect("failed to subscribe spec003 recorder");
+    topics
+}
+
+#[test]
+fn set_active_buffer_publishes_active_changed_event() {
+    let host = BrickHost::new();
+    let topics = spec003_collect_topics(&host);
+
+    let first = host.buffers().create_untitled("first").unwrap();
+    let second = host.buffers().create_untitled("second").unwrap();
+    // Opening buffers keeps the first buffer active; only buffer:opened is emitted.
+    assert_eq!(
+        host.buffers().active_buffer_id(),
+        Some(first),
+        "first created buffer must stay active"
+    );
+    topics.lock().unwrap().clear();
+
+    host.buffers().set_active_buffer(second).unwrap();
+    let recorded = topics.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|t| t == "buffer:active_changed"),
+        "expected buffer:active_changed after switching active buffer, got {recorded:?}"
+    );
+
+    topics.lock().unwrap().clear();
+    host.buffers().set_active_buffer(second).unwrap();
+    let recorded = topics.lock().unwrap().clone();
+    assert!(
+        !recorded.iter().any(|t| t == "buffer:active_changed"),
+        "re-activating the same buffer must not emit buffer:active_changed, got {recorded:?}"
+    );
+}
+
+#[test]
+fn core_save_file_writes_workspace_file_and_emits_events() {
+    let ws = Spec003TempWorkspace::new("save-file");
+    std::fs::write(ws.path.join("notes.txt"), "alpha beta").unwrap();
+    let host = BrickHost::with_workspace(&ws.path);
+    let topics = spec003_collect_topics(&host);
+
+    host.bus()
+        .dispatch_command("core.open_file", json!({ "path": "notes.txt" }))
+        .expect("core.open_file failed");
+    let snap = host.buffers().active_buffer().unwrap().unwrap();
+    assert_eq!(snap.content, "alpha beta");
+
+    let edited = "alpha beta gamma".to_string();
+    host.buffers()
+        .apply_edit(
+            snap.id,
+            TextEdit::Replace {
+                start: 0,
+                end: snap.content.len(),
+                text: edited.clone(),
+            },
+        )
+        .unwrap();
+    assert!(host.buffers().active_buffer().unwrap().unwrap().is_dirty);
+
+    let res = host
+        .bus()
+        .dispatch_command("core.save_file", json!({ "path": "out/saved.md" }))
+        .expect("core.save_file failed");
+    assert_eq!(res["path"], "out/saved.md", "unexpected result: {res}");
+    assert_eq!(
+        res["buffer_id"],
+        host.buffers().active_buffer_id().unwrap().as_u64()
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path.join("out/saved.md")).unwrap(),
+        edited
+    );
+    let saved_snap = host.buffers().active_buffer().unwrap().unwrap();
+    assert!(!saved_snap.is_dirty);
+    assert!(saved_snap
+        .path
+        .as_ref()
+        .expect("saved buffer must carry path")
+        .ends_with("out/saved.md"));
+
+    let recorded = topics.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|t| t == "buffer:saved"),
+        "expected buffer:saved event, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|t| t == "workspace:file_saved"),
+        "expected workspace:file_saved event, got {recorded:?}"
+    );
+}
+
+#[test]
+fn core_save_file_defaults_to_existing_buffer_path() {
+    let ws = Spec003TempWorkspace::new("save-existing");
+    std::fs::write(ws.path.join("notes.txt"), "alpha").unwrap();
+    let host = BrickHost::with_workspace(&ws.path);
+
+    host.bus()
+        .dispatch_command("core.open_file", json!({ "path": "notes.txt" }))
+        .unwrap();
+    let snap = host.buffers().active_buffer().unwrap().unwrap();
+    host.buffers()
+        .apply_edit(
+            snap.id,
+            TextEdit::Replace {
+                start: 0,
+                end: snap.content.len(),
+                text: "alpha rewritten".to_string(),
+            },
+        )
+        .unwrap();
+
+    let res = host
+        .bus()
+        .dispatch_command("core.save_file", json!({}))
+        .expect("core.save_file without path must reuse buffer path");
+    assert_eq!(res["path"], "notes.txt");
+    assert_eq!(
+        std::fs::read_to_string(ws.path.join("notes.txt")).unwrap(),
+        "alpha rewritten"
+    );
+}
+
+#[test]
+fn core_save_file_rejects_untitled_traversal_and_absolute_paths() {
+    let host = BrickHost::new();
+    host.buffers().create_untitled("welcome").unwrap();
+    let err = host
+        .bus()
+        .dispatch_command("core.save_file", json!({}))
+        .expect_err("saving an untitled buffer without a path must fail");
+    assert!(matches!(err, BrickError::InvalidInput(_)), "got {err:?}");
+
+    let ws = Spec003TempWorkspace::new("save-reject");
+    std::fs::write(ws.path.join("notes.txt"), "alpha").unwrap();
+    let host = BrickHost::with_workspace(&ws.path);
+    host.bus()
+        .dispatch_command("core.open_file", json!({ "path": "notes.txt" }))
+        .unwrap();
+    for bad_path in ["../escape.txt", "/etc/brickide-pwned", "nested/../../escape.txt", ".", "out/"] {
+        let err = host
+            .bus()
+            .dispatch_command("core.save_file", json!({ "path": bad_path }))
+            .expect_err(&format!("expected rejection for path '{bad_path}'"));
+        assert!(
+            matches!(err, BrickError::InvalidInput(_)),
+            "path '{bad_path}' must be rejected, got {err:?}"
+        );
+    }
+    assert!(!ws.path.join("escape.txt").exists());
+}
+
+#[test]
+fn list_workspace_files_returns_bounded_relative_paths() {
+    let ws = Spec003TempWorkspace::new("list-files");
+    std::fs::write(ws.path.join("a.txt"), "a").unwrap();
+    std::fs::create_dir_all(ws.path.join("src/deep")).unwrap();
+    std::fs::write(ws.path.join("src/main.rs"), "fn main() {}").unwrap();
+    std::fs::write(ws.path.join("src/deep/mod.rs"), "mod x;").unwrap();
+    std::fs::create_dir_all(ws.path.join("target/release")).unwrap();
+    std::fs::write(ws.path.join("target/release/junk.rs"), "junk").unwrap();
+    std::fs::create_dir_all(ws.path.join(".git")).unwrap();
+    std::fs::write(ws.path.join(".git/config"), "[core]").unwrap();
+    std::fs::write(ws.path.join(".hidden-file"), "dot file").unwrap();
+
+    let host = BrickHost::with_workspace(&ws.path);
+    let files = host.list_workspace_files();
+    assert!(files.contains(&"a.txt".to_string()), "got {files:?}");
+    assert!(
+        files.contains(&"src/main.rs".to_string()),
+        "got {files:?}"
+    );
+    assert!(
+        files.contains(&"src/deep/mod.rs".to_string()),
+        "got {files:?}"
+    );
+    assert!(
+        files.iter().all(|f| !f.starts_with("target/")
+            && !f.starts_with(".git/")
+            && !f.starts_with('.')),
+        "noise directories must be skipped, got {files:?}"
+    );
+    assert!(files.len() <= 500);
+
+    let no_workspace = BrickHost::new();
+    assert!(
+        no_workspace.list_workspace_files().is_empty(),
+        "host without workspace root must list no files"
+    );
+}
+
+#[test]
+fn closing_active_buffer_publishes_active_changed_for_fallback() {
+    let host = BrickHost::new();
+    let topics = spec003_collect_topics(&host);
+    let first = host.buffers().create_untitled("first").unwrap();
+    let second = host.buffers().create_untitled("second").unwrap();
+    host.buffers().set_active_buffer(second).unwrap();
+    topics.lock().unwrap().clear();
+
+    host.buffers().close(second).unwrap();
+    let recorded = topics.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|t| t == "buffer:closed"),
+        "expected buffer:closed, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|t| t == "buffer:active_changed"),
+        "expected buffer:active_changed after closing the active buffer, got {recorded:?}"
+    );
+    assert_eq!(host.buffers().active_buffer_id(), Some(first));
+}
+
+#[cfg(unix)]
+#[test]
+fn core_save_file_rejects_symlink_escapes_outside_workspace_root() {
+    use std::os::unix::fs::symlink;
+
+    let ws = Spec003TempWorkspace::new("save-symlink");
+    std::fs::write(ws.path.join("notes.txt"), "alpha").unwrap();
+    let outside_dir = std::env::temp_dir().join(format!(
+        "brickide-spec003-outside-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("secret.txt");
+    std::fs::write(&outside_file, "outside").unwrap();
+
+    symlink(&outside_file, ws.path.join("linked.txt")).unwrap();
+    symlink(&outside_dir, ws.path.join("dir_link")).unwrap();
+
+    let host = BrickHost::with_workspace(&ws.path);
+    host.bus()
+        .dispatch_command("core.open_file", json!({ "path": "notes.txt" }))
+        .unwrap();
+
+    for bad_path in ["linked.txt", "dir_link/new.md"] {
+        let err = host
+            .bus()
+            .dispatch_command("core.save_file", json!({ "path": bad_path }))
+            .expect_err(&format!("expected symlink escape rejection for '{bad_path}'"));
+        assert!(
+            matches!(err, BrickError::InvalidInput(_)),
+            "symlink escape '{bad_path}' must be rejected, got {err:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).unwrap(),
+        "outside",
+        "escaped write must not modify the outside target"
+    );
+    assert!(!outside_dir.join("new.md").exists());
+    let _ = std::fs::remove_dir_all(&outside_dir);
+}

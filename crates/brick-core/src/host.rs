@@ -12,6 +12,14 @@ use std::sync::{Arc, RwLock, Weak};
 
 /// Maximum file size (1 MiB) allowed for `fs_read_file` and `core.open_file`.
 pub const MAX_FS_READ_BYTES: usize = 1024 * 1024;
+/// Maximum buffer content size (1 MiB) allowed for `core.save_file` workspace writes.
+pub const MAX_FS_WRITE_BYTES: usize = 1024 * 1024;
+/// Cap on files returned by [`BrickHost::list_workspace_files`].
+const WORKSPACE_LIST_MAX_FILES: usize = 500;
+/// Directory depth cap for [`BrickHost::list_workspace_files`].
+const WORKSPACE_LIST_MAX_DEPTH: usize = 8;
+/// Well-known noise directories skipped by [`BrickHost::list_workspace_files`].
+const WORKSPACE_LIST_SKIP_DIRS: &[&str] = &["target", "node_modules", "dist", "graphify-out"];
 
 struct LoadedBrick {
     manifest: BrickManifest,
@@ -269,6 +277,64 @@ impl BrickHost {
             }),
         );
 
+        let host_weak = Arc::downgrade(&host);
+        let _ = host.bus.register_internal_command(
+            "core",
+            "core.save_file",
+            Arc::new(move |_cmd, payload| {
+                let host = host_weak
+                    .upgrade()
+                    .ok_or_else(|| BrickError::Internal("brick host shut down".into()))?;
+                let buffer_id = payload["buffer_id"]
+                    .as_u64()
+                    .or_else(|| payload["bufferId"].as_u64())
+                    .map(BufferId::new)
+                    .or_else(|| host.buffers.active_buffer_id())
+                    .ok_or_else(|| {
+                        BrickError::InvalidInput(
+                            "core.save_file requires an active buffer".into(),
+                        )
+                    })?;
+                let snap = host.buffers.get(buffer_id)?;
+                if snap.content.len() > MAX_FS_WRITE_BYTES {
+                    return Err(BrickError::InvalidInput(format!(
+                        "buffer content exceeds maximum write size of {MAX_FS_WRITE_BYTES} bytes"
+                    )));
+                }
+                let target_abs = match payload["path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(rel_path) => host.write_workspace_file(rel_path, &snap.content)?,
+                    None => {
+                        let path = snap.path.clone().ok_or_else(|| {
+                            BrickError::InvalidInput(
+                                "core.save_file requires 'path' for an untitled buffer".into(),
+                            )
+                        })?;
+                        host.write_existing_workspace_file(&path, &snap.content)?
+                    }
+                };
+                let rel_path = host
+                    .workspace_relative_path(&target_abs)
+                    .unwrap_or_else(|| target_abs.to_string_lossy().into_owned());
+                host.buffers.save(buffer_id, Some(target_abs))?;
+                host.bus.publish(
+                    "core",
+                    "workspace:file_saved",
+                    json!({
+                        "path": rel_path,
+                        "buffer_id": buffer_id.as_u64(),
+                    }),
+                )?;
+                Ok(json!({
+                    "buffer_id": buffer_id.as_u64(),
+                    "path": rel_path,
+                }))
+            }),
+        );
+
         host
     }
 
@@ -284,6 +350,77 @@ impl BrickHost {
             .workspace_root
             .write()
             .expect("workspace_root lock poisoned") = workspace_root;
+    }
+    /// Lists workspace-relative file paths via a bounded recursive walk, skipping noise directories.
+    pub fn list_workspace_files(&self) -> Vec<String> {
+        let Some(root) = self.workspace_root() else {
+            return Vec::new();
+        };
+        let Ok(canon_root) = std::fs::canonicalize(&root) else {
+            return Vec::new();
+        };
+        let mut files: Vec<String> = Vec::new();
+        let mut stack: Vec<(PathBuf, usize)> = vec![(canon_root.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if files.len() >= WORKSPACE_LIST_MAX_FILES || depth >= WORKSPACE_LIST_MAX_DEPTH {
+                continue;
+            }
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut level: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+            level.sort();
+            for path in level {
+                if files.len() >= WORKSPACE_LIST_MAX_FILES {
+                    break;
+                }
+                let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                // Use symlink metadata so symlinked directories are never followed while walking.
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    if name.starts_with('.')
+                        || WORKSPACE_LIST_SKIP_DIRS.contains(&name.as_str())
+                    {
+                        continue;
+                    }
+                    stack.push((path, depth + 1));
+                } else if metadata.is_file() {
+                    // Dot-files stay hidden from the picker alongside dot-directories.
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    // Skip symlinked files resolving outside the workspace root.
+                    if let Ok(canon) = std::fs::canonicalize(&path) {
+                        if !canon.starts_with(&canon_root) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                    if let Ok(rel) = path.strip_prefix(&canon_root) {
+                        let posix = rel
+                            .components()
+                            .filter_map(|c| match c {
+                                Component::Normal(s) => {
+                                    Some(s.to_string_lossy().into_owned())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        files.push(posix);
+                    }
+                }
+            }
+        }
+        files.sort();
+        files.truncate(WORKSPACE_LIST_MAX_FILES);
+        files
     }
 
     pub fn buffers(&self) -> &Arc<BufferManager> {
@@ -665,6 +802,135 @@ impl BrickHost {
             BrickError::InvalidInput(format!("file '{rel_path}' is not valid UTF-8"))
         })?;
         Ok((canon_file, content))
+    }
+    fn canonical_workspace_root(&self) -> Result<PathBuf, BrickError> {
+        let root = self
+            .workspace_root()
+            .ok_or_else(|| BrickError::InvalidInput("no workspace root configured".into()))?;
+        std::fs::canonicalize(&root).map_err(|err| {
+            BrickError::Internal(format!(
+                "workspace root '{}' cannot be resolved: {err}",
+                root.display()
+            ))
+        })
+    }
+    /// Returns the workspace-relative POSIX path for `abs_path` when it lives under the root.
+    fn workspace_relative_path(&self, abs_path: &Path) -> Option<String> {
+        let root = self.workspace_root()?;
+        let canon_root = std::fs::canonicalize(&root).ok()?;
+        let canon_target = std::fs::canonicalize(abs_path).ok()?;
+        let rel = canon_target.strip_prefix(&canon_root).ok()?;
+        Some(
+            rel.components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    }
+    /// Writes `content` to the workspace-relative `rel_path`, creating missing parents inside the root.
+    fn write_workspace_file(&self, rel_path: &str, content: &str) -> Result<PathBuf, BrickError> {
+        validate_relative_subpath(rel_path, false).map_err(|err| {
+            BrickError::InvalidInput(format!("invalid save path '{rel_path}': {err}"))
+        })?;
+        // Degenerate spellings (".", trailing separators) would target the root itself
+        // or a directory-style path rather than a file.
+        if rel_path.ends_with('/') || rel_path.ends_with('\\') {
+            return Err(BrickError::InvalidInput(format!(
+                "save path '{rel_path}' must name a file"
+            )));
+        }
+        if Path::new(rel_path).file_name().is_none() {
+            return Err(BrickError::InvalidInput(format!(
+                "save path '{rel_path}' must name a file"
+            )));
+        }
+        if content.len() > MAX_FS_WRITE_BYTES {
+            return Err(BrickError::InvalidInput(format!(
+                "buffer content exceeds maximum write size of {MAX_FS_WRITE_BYTES} bytes"
+            )));
+        }
+        let canon_root = self.canonical_workspace_root()?;
+        // The candidate stays confined because `rel_path` passed traversal validation.
+        let target = canon_root.join(rel_path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                BrickError::Internal(format!(
+                    "failed to create parent directories for '{rel_path}': {err}"
+                ))
+            })?;
+            let canon_parent = std::fs::canonicalize(parent).map_err(|err| {
+                BrickError::Internal(format!(
+                    "failed to resolve parent of '{rel_path}': {err}"
+                ))
+            })?;
+            if !canon_parent.starts_with(&canon_root) {
+                return Err(BrickError::InvalidInput(format!(
+                    "save path '{rel_path}' escapes workspace root"
+                )));
+            }
+        }
+        // Reject existing symlink targets resolving outside the workspace root.
+        if let Ok(canon_target) = std::fs::canonicalize(&target) {
+            if !canon_target.starts_with(&canon_root) {
+                return Err(BrickError::InvalidInput(format!(
+                    "save path '{rel_path}' escapes workspace root"
+                )));
+            }
+        }
+        std::fs::write(&target, content).map_err(|err| {
+            BrickError::Internal(format!("failed to write '{rel_path}': {err}"))
+        })?;
+        Ok(target)
+    }
+    /// Writes `content` to an existing absolute buffer path that must stay inside the workspace root.
+    fn write_existing_workspace_file(
+        &self,
+        abs_path: &Path,
+        content: &str,
+    ) -> Result<PathBuf, BrickError> {
+        if content.len() > MAX_FS_WRITE_BYTES {
+            return Err(BrickError::InvalidInput(format!(
+                "buffer content exceeds maximum write size of {MAX_FS_WRITE_BYTES} bytes"
+            )));
+        }
+        let canon_root = self.canonical_workspace_root()?;
+        let parent =
+            abs_path
+                .parent()
+                .ok_or_else(|| BrickError::InvalidInput(format!(
+                    "buffer path '{}' has no parent directory",
+                    abs_path.display()
+                )))?;
+        let canon_parent = std::fs::canonicalize(parent).map_err(|err| {
+            BrickError::Internal(format!(
+                "failed to resolve buffer path '{}': {err}",
+                abs_path.display()
+            ))
+        })?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(BrickError::InvalidInput(format!(
+                "buffer path '{}' escapes workspace root",
+                abs_path.display()
+            )));
+        }
+        if let Ok(canon_target) = std::fs::canonicalize(abs_path) {
+            if !canon_target.starts_with(&canon_root) {
+                return Err(BrickError::InvalidInput(format!(
+                    "buffer path '{}' escapes workspace root",
+                    abs_path.display()
+                )));
+            }
+        }
+        std::fs::write(abs_path, content).map_err(|err| {
+            BrickError::Internal(format!(
+                "failed to write buffer path '{}': {err}",
+                abs_path.display()
+            ))
+        })?;
+        Ok(abs_path.to_path_buf())
     }
 }
 

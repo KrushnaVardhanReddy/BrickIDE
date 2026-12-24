@@ -56,7 +56,61 @@
     .toolbar {
       display: flex;
       align-items: center;
-      gap: 0.5rem;
+      gap: 0.75rem;
+    }
+    .menubar {
+      display: flex;
+      align-items: center;
+      gap: 0.15rem;
+    }
+    .menu {
+      position: relative;
+    }
+    .menu-button {
+      background: transparent;
+      border: 1px solid transparent;
+      padding: 0.3rem 0.6rem;
+      font-size: 0.8rem;
+    }
+    .menu-button:hover, .menu-button[aria-expanded="true"] {
+      border-color: var(--border);
+      background: var(--panel);
+    }
+    .menu-dropdown {
+      position: absolute;
+      top: calc(100% + 0.25rem);
+      left: 0;
+      min-width: 210px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.3rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.15rem;
+      z-index: 60;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    }
+    .menu-item {
+      text-align: left;
+      width: 100%;
+      background: transparent;
+      border: 0;
+      padding: 0.35rem 0.55rem;
+      font-size: 0.8rem;
+    }
+    .menu-item:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .file-open-row {
+      width: 100%;
+      text-align: left;
+    }
+    .modal-panel {
+      min-width: min(520px, calc(100vw - 3rem));
+      max-width: min(640px, calc(100vw - 2rem));
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
     }
     .workspace {
       flex: 1;
@@ -298,11 +352,59 @@
       <span style="color: var(--muted); font-weight: 400;">Microkernel Core</span>
     </div>
     <div class="toolbar">
-      <button type="button" x-on:click="undo()">Undo</button>
-      <button type="button" x-on:click="redo()">Redo</button>
-      <button type="button" class="btn-primary" x-on:click="save()">Save</button>
-      <button type="button" x-on:click="showBricks = !showBricks" x-text="showBricks ? 'Hide Bricks' : 'Bricks'">Hide Bricks</button>
-      <button type="button" x-on:click="showEvents = !showEvents" x-text="showEvents ? 'Hide Bus' : 'Show Bus'">Show Bus</button>
+      <nav class="menubar" aria-label="Application menu bar" x-on:click.outside="openMenu = null">
+        <div class="menu" id="menu-file">
+          <button
+            type="button"
+            class="menu-button"
+            :aria-expanded="openMenu === 'file' ? 'true' : 'false'"
+            x-on:click="toggleMenu('file')"
+            x-text="openMenu === 'file' ? 'File ▾' : 'File'"
+          >File</button>
+          <div class="menu-dropdown" x-show="openMenu === 'file'" x-cloak>
+            <button type="button" class="menu-item" x-on:click="newBuffer()">New Buffer</button>
+            <button type="button" class="menu-item" x-on:click="openModal('/files/open')">Open File…</button>
+            <button type="button" class="menu-item" x-on:click="save()">Save</button>
+            <button type="button" class="menu-item" x-on:click="openModal('/files/save')">Save As…</button>
+          </div>
+        </div>
+        <div class="menu" id="menu-edit">
+          <button
+            type="button"
+            class="menu-button"
+            :aria-expanded="openMenu === 'edit' ? 'true' : 'false'"
+            x-on:click="toggleMenu('edit')"
+            x-text="openMenu === 'edit' ? 'Edit ▾' : 'Edit'"
+          >Edit</button>
+          <div class="menu-dropdown" x-show="openMenu === 'edit'" x-cloak>
+            <button type="button" class="menu-item" x-on:click="undo()">Undo</button>
+            <button type="button" class="menu-item" x-on:click="redo()">Redo</button>
+          </div>
+        </div>
+        <div class="menu" id="menu-view">
+          <button
+            type="button"
+            class="menu-button"
+            :aria-expanded="openMenu === 'view' ? 'true' : 'false'"
+            x-on:click="toggleMenu('view')"
+            x-text="openMenu === 'view' ? 'View ▾' : 'View'"
+          >View</button>
+          <div class="menu-dropdown" x-show="openMenu === 'view'" x-cloak>
+            <button
+              type="button"
+              class="menu-item"
+              x-on:click="showBricks = !showBricks"
+              x-text="showBricks ? 'Hide Brick Manager' : 'Show Brick Manager'"
+            >Show Brick Manager</button>
+            <button
+              type="button"
+              class="menu-item"
+              x-on:click="showEvents = !showEvents"
+              x-text="showEvents ? 'Hide Event Bus' : 'Show Event Bus'"
+            >Show Event Bus</button>
+          </div>
+        </div>
+      </nav>
     </div>
   </header>
 
@@ -525,6 +627,7 @@
           !path.startsWith("/slots/") &&
           !path.startsWith("/commands/") &&
           !path.startsWith("/bricks") &&
+          !path.startsWith("/files/") &&
           path !== "/events" &&
           path !== "/buffers/active"
         ) {
@@ -561,11 +664,13 @@
     function brickShell() {
       return {
         bufferId: null,
+        bufferPath: null,
         content: "",
         version: 1,
         isDirty: false,
         showEvents: true,
         showBricks: true,
+        openMenu: null,
         bricks: [],
         async init() {
           const tauri = window.__TAURI__;
@@ -578,6 +683,13 @@
 
           await this.refreshBricks();
 
+          window.addEventListener("keydown", (evt) => {
+            if (evt.key === "Escape") {
+              this.openMenu = null;
+              this.clearModal();
+            }
+          });
+
           if (tauri.event && typeof tauri.event.listen === "function") {
             await tauri.event.listen("ui:slot_refresh", () => {
               document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
@@ -588,6 +700,14 @@
               if (typeof topic === "string" && topic.length > 0) {
                 const domTopic = "brick:" + topic.replace(/:/g, "-");
                 window.dispatchEvent(new CustomEvent(domTopic, { detail: event.payload }));
+                if (
+                  topic === "buffer:opened" ||
+                  topic === "buffer:active_changed" ||
+                  topic === "buffer:closed" ||
+                  topic === "workspace:file_saved"
+                ) {
+                  this.refreshEditor();
+                }
                 if (
                   topic === "brick:loaded" ||
                   topic === "brick:unloaded" ||
@@ -603,6 +723,69 @@
 
           document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
           document.body.dispatchEvent(new CustomEvent("brick:event"));
+        },
+        toggleMenu(name) {
+          this.openMenu = this.openMenu === name ? null : name;
+        },
+        async refreshEditor() {
+          const tauri = window.__TAURI__;
+          if (!tauri || !tauri.core) return;
+          try {
+            const snap = await tauri.core.invoke("get_active_buffer");
+            if (snap) {
+              this.applySnapshot(snap);
+            }
+          } catch (err) {
+            console.error("Editor refresh failed:", err);
+          }
+        },
+        async openModal(path) {
+          const tauri = window.__TAURI__;
+          if (!tauri || !tauri.core) return;
+          this.openMenu = null;
+          try {
+            const html = await tauri.core.invoke("htmx_request", {
+              method: "GET",
+              path: path,
+              params: null,
+            });
+            const host = document.querySelector("#slot-modal-host");
+            if (host) {
+              host.innerHTML = html;
+            }
+          } catch (err) {
+            console.error("Failed to load modal fragment:", err);
+          }
+        },
+        async clearModal() {
+          const host = document.querySelector("#slot-modal-host");
+          if (!host || host.innerHTML === "") {
+            return;
+          }
+          const tauri = window.__TAURI__;
+          if (tauri && tauri.core) {
+            try {
+              await tauri.core.invoke("htmx_request", {
+                method: "GET",
+                path: "/files/close",
+                params: null,
+              });
+            } catch (err) {
+              console.error("Failed to close modal:", err);
+            }
+          }
+          host.innerHTML = "";
+        },
+        async newBuffer() {
+          const tauri = window.__TAURI__;
+          if (!tauri || !tauri.core) return;
+          this.openMenu = null;
+          try {
+            const snap = await tauri.core.invoke("create_buffer", { initialContent: "" });
+            this.applySnapshot(snap);
+          } catch (err) {
+            console.error("Failed to create buffer:", err);
+          }
         },
         async refreshBricks() {
           const tauri = window.__TAURI__;
@@ -644,6 +827,7 @@
         },
         applySnapshot(snap) {
           this.bufferId = snap.id;
+          this.bufferPath = snap.path || null;
           this.content = snap.content;
           this.version = snap.version;
           this.isDirty = snap.is_dirty;
@@ -651,13 +835,23 @@
         async syncBuffer() {
           const tauri = window.__TAURI__;
           if (!tauri || !tauri.core || this.bufferId === null) return;
-          const snap = await tauri.core.invoke("set_buffer_content", {
-            bufferId: this.bufferId,
-            content: this.content,
-          });
-          this.bufferId = snap.id;
-          this.version = snap.version;
-          this.isDirty = snap.is_dirty;
+          // Capture the target buffer and content at input time: if the active buffer is
+          // switched (explorer open, core command) while this debounced call is in flight,
+          // the stale result must never clobber the newly active buffer's editor state.
+          const targetId = this.bufferId;
+          const targetContent = this.content;
+          try {
+            const snap = await tauri.core.invoke("set_buffer_content", {
+              bufferId: targetId,
+              content: targetContent,
+            });
+            if (snap && snap.id === this.bufferId) {
+              this.version = snap.version;
+              this.isDirty = snap.is_dirty;
+            }
+          } catch (err) {
+            console.error("Buffer sync failed:", err);
+          }
         },
         async undo() {
           const tauri = window.__TAURI__;
@@ -674,11 +868,23 @@
         async save() {
           const tauri = window.__TAURI__;
           if (!tauri || !tauri.core || this.bufferId === null) return;
-          const snap = await tauri.core.invoke("save_buffer", {
-            bufferId: this.bufferId,
-            path: null,
-          });
-          this.applySnapshot(snap);
+          this.openMenu = null;
+          // Buffers already tied to a workspace file persist in place via core.save_file;
+          // untitled buffers route through the Save As modal flow.
+          if (this.bufferPath) {
+            try {
+              await tauri.core.invoke("dispatch_command", {
+                command: "core.save_file",
+                payload: {},
+              });
+              await this.refreshEditor();
+            } catch (err) {
+              console.error("Save failed:", err);
+              await this.openModal("/files/save");
+            }
+            return;
+          }
+          await this.openModal("/files/save");
         },
       };
     }

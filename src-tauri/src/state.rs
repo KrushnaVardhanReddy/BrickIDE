@@ -603,15 +603,61 @@ impl AppState {
     }
 
     /// Marks `buffer_id` as saved (optionally updating its path) and returns the updated snapshot.
+    /// Marks buffer `buffer_id` as saved (optionally adopting a workspace-confined path) and returns its snapshot.
     pub fn save_buffer(
         &self,
         buffer_id: BufferId,
         path: Option<String>,
     ) -> Result<BufferSnapshot, String> {
+        let resolved_path = match path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(rel_path) => {
+                let root = self
+                    .inner
+                    .host
+                    .workspace_root()
+                    .and_then(|root| std::fs::canonicalize(&root).ok())
+                    .ok_or_else(|| {
+                        "save paths require a configured workspace root".to_string()
+                    })?;
+                // Reject absolute and traversing spellings before any containment check.
+                if rel_path.starts_with('/') || rel_path.starts_with('\\') {
+                    return Err(format!("absolute save path '{rel_path}' is not allowed"));
+                }
+                if rel_path
+                    .split(['/', '\\'])
+                    .any(|segment| segment.trim() == "..")
+                {
+                    return Err(format!("save path '{rel_path}' escapes workspace root"));
+                }
+                let candidate = root.join(rel_path);
+                if let Some(parent) = candidate.parent() {
+                    let canon_parent =
+                        std::fs::canonicalize(parent).map_err(|err| err.to_string())?;
+                    if !canon_parent.starts_with(&root) {
+                        return Err(format!(
+                            "save path '{rel_path}' escapes workspace root"
+                        ));
+                    }
+                }
+                if let Ok(canon_target) = std::fs::canonicalize(&candidate) {
+                    if !canon_target.starts_with(&root) {
+                        return Err(format!(
+                            "save path '{rel_path}' escapes workspace root"
+                        ));
+                    }
+                }
+                Some(candidate)
+            }
+        };
         self.inner
             .host
             .buffers()
-            .save(buffer_id, path.map(PathBuf::from))
+            .save(buffer_id, resolved_path)
             .map_err(|err| err.to_string())?;
         self.inner
             .host
@@ -673,10 +719,47 @@ impl AppState {
             if clean_path == "/bricks" {
                 return Ok(self.render_brick_manager_fragment());
             }
+            if clean_path == "/files/open" {
+                return Ok(self.render_open_files_fragment());
+            }
+            if clean_path == "/files/save" {
+                return Ok(self.render_save_as_fragment());
+            }
+            if clean_path == "/files/close" {
+                return Ok(String::new());
+            }
         }
 
         if method == "POST" {
             let payload = params.unwrap_or_else(|| json!({}));
+            if clean_path == "/files/open" {
+                let path = match extract_path_payload(&payload) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return Ok(self.render_modal_error_fragment(&err));
+                    }
+                };
+                return match self.dispatch_command("core.open_file", json!({ "path": path })) {
+                    Ok(_) => Ok(String::new()),
+                    Err(err) => Ok(self.render_modal_error_fragment(&format!(
+                        "Failed to open '{path}': {err}"
+                    ))),
+                };
+            }
+            if clean_path == "/files/save" {
+                let path = match extract_path_payload(&payload) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return Ok(self.render_modal_error_fragment(&err));
+                    }
+                };
+                return match self.dispatch_command("core.save_file", json!({ "path": path })) {
+                    Ok(_) => Ok(String::new()),
+                    Err(err) => Ok(self.render_modal_error_fragment(&format!(
+                        "Failed to save '{path}': {err}"
+                    ))),
+                };
+            }
             if clean_path == "/bricks/load" {
                 let id = extract_brick_id(&payload)?;
                 let _ = self.load_brick(id)?;
@@ -711,6 +794,97 @@ impl AppState {
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// Renders the workspace file picker modal body for the Open File flow.
+    fn render_open_files_fragment(&self) -> String {
+        let files = self.inner.host.list_workspace_files();
+        if files.is_empty() {
+            return r##"<section class="brick-panel modal-panel" data-modal="open-file">
+                    <header class="brick-header">
+                        <div><h3>Open File</h3><span class="brick-id">core chrome</span></div>
+                        <button type="button" class="btn-ghost" hx-get="/files/close" hx-target="#slot-modal-host" hx-swap="innerHTML">Close</button>
+                    </header>
+                    <p style="margin:0;color:var(--muted);font-size:0.78rem;">No workspace configured. Open a workspace folder to list files.</p>
+                </section>"##
+                .to_string();
+        }
+        const MAX_ROWS: usize = 200;
+        let mut rows = String::new();
+        for path in files.iter().take(MAX_ROWS) {
+            let escaped_path = escape_html(path);
+            let vals = serde_json::to_string(&json!({ "path": path }))
+                .unwrap_or_else(|_| "{}".to_string());
+            let escaped_vals = escape_html(&vals);
+            rows.push_str(&format!(
+                "<li style=\"list-style:none;\"><button type=\"button\" class=\"btn-ghost file-open-row\" hx-post=\"/files/open\" hx-vals=\"{escaped_vals}\" hx-target=\"#slot-modal-host\" hx-swap=\"innerHTML\">{escaped_path}</button></li>"
+            ));
+        }
+        if files.len() > MAX_ROWS {
+            rows.push_str(&format!(
+                "<li style=\"list-style:none;color:var(--muted);font-size:0.75rem;\">… {} more files not shown</li>",
+                files.len() - MAX_ROWS
+            ));
+        }
+        format!(
+            r##"<section class="brick-panel modal-panel" data-modal="open-file">
+                <header class="brick-header">
+                    <div><h3>Open File</h3><span class="brick-id">workspace files</span></div>
+                    <button type="button" class="btn-ghost" hx-get="/files/close" hx-target="#slot-modal-host" hx-swap="innerHTML">Close</button>
+                </header>
+                <ul style="margin:0.45rem 0 0;padding:0;display:flex;flex-direction:column;gap:0.2rem;max-height:320px;overflow-y:auto;font-size:0.8rem;">{rows}</ul>
+            </section>"##
+        )
+    }
+
+    /// Renders the Save As modal body pre-filled with the active buffer's workspace path.
+    fn render_save_as_fragment(&self) -> String {
+        let current = self
+            .active_buffer()
+            .ok()
+            .flatten()
+            .and_then(|snap| snap.path)
+            .and_then(|path| {
+                self.inner
+                    .host
+                    .workspace_root()
+                    .and_then(|root| std::fs::canonicalize(&root).ok())
+                    .and_then(|canon_root| {
+                        path.strip_prefix(&canon_root).ok().map(|p| p.to_path_buf())
+                    })
+            })
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let escaped_current = escape_html(&current);
+        format!(
+            r##"<section class="brick-panel modal-panel" data-modal="save-as">
+                <header class="brick-header">
+                    <div><h3>Save As</h3><span class="brick-id">workspace-relative path</span></div>
+                    <button type="button" class="btn-ghost" hx-get="/files/close" hx-target="#slot-modal-host" hx-swap="innerHTML">Close</button>
+                </header>
+                <form hx-post="/files/save" hx-target="#slot-modal-host" hx-swap="innerHTML" style="display:flex;flex-direction:column;gap:0.45rem;margin-top:0.45rem;">
+                    <input type="text" name="path" value="{escaped_current}" placeholder="src/new-file.md" style="width:100%;padding:0.35rem 0.5rem;border:1px solid var(--border);border-radius:6px;background:var(--panel-alt);color:var(--text);font-size:0.8rem;" />
+                    <div style="display:flex;gap:0.4rem;justify-content:flex-end;">
+                        <button type="button" class="btn-ghost" hx-get="/files/close" hx-target="#slot-modal-host" hx-swap="innerHTML">Cancel</button>
+                        <button type="submit" class="btn-primary">Save</button>
+                    </div>
+                </form>
+            </section>"##
+        )
+    }
+
+    /// Renders a modal error body keeping the modal open after a failed open/save action.
+    fn render_modal_error_fragment(&self, message: &str) -> String {
+        let escaped_message = escape_html(message);
+        format!(
+            r##"<section class="brick-panel modal-panel" data-modal="error">
+                <header class="brick-header">
+                    <div><h3>Action Failed</h3><span class="brick-id">core chrome</span></div>
+                    <button type="button" class="btn-ghost" hx-get="/files/close" hx-target="#slot-modal-host" hx-swap="innerHTML">Close</button>
+                </header>
+                <p style="margin:0.45rem 0 0;color:var(--warn);font-size:0.78rem;">{escaped_message}</p>
+            </section>"##
+        )
     }
 
     fn render_events_fragment(&self) -> String {
@@ -812,6 +986,17 @@ fn extract_optional_slot(payload: &serde_json::Value) -> Result<Option<UiSlot>, 
         }
         Some(other) => Err(format!("invalid 'slot' value: {other}")),
     }
+}
+
+fn extract_path_payload(payload: &serde_json::Value) -> Result<String, String> {
+    let path = payload
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing non-empty 'path'".to_string())?
+        .to_string();
+    Ok(path)
 }
 
 fn parse_slot_slug(slug: &str) -> Result<UiSlot, String> {

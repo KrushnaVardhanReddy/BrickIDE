@@ -212,7 +212,8 @@ fn typing_updates_buffer_emits_events_and_updates_active_buffer_endpoint() {
 
 #[test]
 fn undo_redo_save_and_create_buffer_update_active_buffer_and_emit_refresh() {
-    let state = AppState::new();
+    let ws = TempWorkspace::new("save-ipc");
+    let state = AppState::with_workspace(&ws.path);
     let initial = state.active_buffer().unwrap().unwrap();
 
     let edited = state
@@ -229,10 +230,18 @@ fn undo_redo_save_and_create_buffer_update_active_buffer_and_emit_refresh() {
     assert!(redone.is_dirty);
 
     let saved = state
-        .save_buffer(initial.id, Some("/tmp/brick_test.txt".to_string()))
+        .save_buffer(initial.id, Some("notes.txt".to_string()))
         .unwrap();
     assert!(!saved.is_dirty);
-    assert_eq!(saved.path.unwrap().to_string_lossy(), "/tmp/brick_test.txt");
+    assert!(saved
+        .path
+        .expect("saved buffer must adopt the provided path")
+        .ends_with("notes.txt"));
+    // Out-of-workspace save paths must be rejected by the validated IPC surface.
+    let escaped = state.save_buffer(initial.id, Some("../escape.txt".to_string()));
+    assert!(escaped.is_err());
+    let absolute = state.save_buffer(initial.id, Some("/tmp/brick_test.txt".to_string()));
+    assert!(absolute.is_err());
 
     let created = state.create_buffer("fresh buffer".to_string()).unwrap();
     assert_ne!(created.id, initial.id);
@@ -741,6 +750,14 @@ fn tauri_repo_bricks_and_theme_nord_load_move_and_execute_via_ipc() {
     );
     let active_after_open: BufferSnapshot = ipc_call(&webview, "get_active_buffer", json!({}));
     assert!(active_after_open.content.contains("[workspace]"));
+    let events_after_open: Vec<brick_sdk::BrickEvent> =
+        ipc_call(&webview, "get_recent_events", json!({}));
+    assert!(
+        events_after_open
+            .iter()
+            .any(|e| e.topic == "buffer:active_changed"),
+        "explorer-triggered core.open_file must publish buffer:active_changed for the webview refresh path"
+    );
 
     // Load Tier 3 @official/git-status-sidecar, move to BottomPanel, then unload cleanly
     let _: BrickSummary = ipc_call(
@@ -782,4 +799,140 @@ fn tauri_repo_bricks_and_theme_nord_load_move_and_execute_via_ipc() {
         json!({ "method": "GET", "path": "/slots/status-bar" }),
     );
     assert!(!status_after_unload.contains("brick-theme-vars"));
+}
+
+// --- Spec 003: /files/* HTMX routes, File menu markup, editor refresh events ---
+
+#[test]
+fn htmx_files_routes_open_and_save_workspace_files() {
+    let ws = TempWorkspace::new("files-routes");
+    std::fs::write(ws.path.join("hello.txt"), "file body").unwrap();
+    std::fs::create_dir_all(ws.path.join("nested")).unwrap();
+    std::fs::write(ws.path.join("nested/deep.md"), "nested body").unwrap();
+
+    let state = AppState::with_workspace(&ws.path);
+
+    let open_html = state.handle_htmx_request("GET", "/files/open").unwrap();
+    assert!(
+        open_html.contains("hello.txt"),
+        "open fragment must list workspace files: {open_html}"
+    );
+    assert!(
+        open_html.contains("nested/deep.md"),
+        "open fragment must list nested files: {open_html}"
+    );
+    assert!(
+        open_html.contains("hx-post=\"/files/open\""),
+        "open fragment entries must post to /files/open: {open_html}"
+    );
+    assert!(
+        open_html.contains("hx-target=\"#slot-modal-host\""),
+        "open fragment entries must target the modal host: {open_html}"
+    );
+    assert!(
+        open_html.contains("hx-get=\"/files/close\""),
+        "open fragment must offer a modal close control: {open_html}"
+    );
+
+    let opened = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/files/open",
+            Some(json!({ "path": "hello.txt" })),
+        )
+        .unwrap();
+    assert_eq!(opened, "", "successful open must clear the modal host");
+    let active = state.active_buffer().unwrap().unwrap();
+    assert_eq!(active.content, "file body");
+    assert!(state
+        .recent_events()
+        .iter()
+        .any(|e| e.topic == "buffer:active_changed"));
+
+    let missing = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/files/open",
+            Some(json!({ "path": "missing.txt" })),
+        )
+        .unwrap();
+    assert!(
+        missing.contains("missing.txt"),
+        "failed open must render an error fragment naming the path: {missing}"
+    );
+
+    let save_form = state.handle_htmx_request("GET", "/files/save").unwrap();
+    assert!(
+        save_form.contains("hx-post=\"/files/save\""),
+        "save fragment must post to /files/save: {save_form}"
+    );
+    assert!(
+        save_form.contains("value=\"hello.txt\""),
+        "save fragment must pre-fill the active buffer's workspace-relative path: {save_form}"
+    );
+
+    let saved = state
+        .handle_htmx_request_with_params(
+            "POST",
+            "/files/save",
+            Some(json!({ "path": "written.md" })),
+        )
+        .unwrap();
+    assert_eq!(saved, "", "successful save must clear the modal host");
+    // The active buffer at save time is the opened hello.txt buffer, so its content is written.
+    assert_eq!(
+        std::fs::read_to_string(ws.path.join("written.md")).unwrap(),
+        "file body"
+    );
+
+    let closed = state.handle_htmx_request("GET", "/files/close").unwrap();
+    assert_eq!(closed, "", "close route must clear the modal host");
+
+    let no_workspace = AppState::new();
+    let notice = no_workspace.handle_htmx_request("GET", "/files/open").unwrap();
+    assert!(
+        notice.contains("No workspace"),
+        "open fragment without workspace must degrade to a notice: {notice}"
+    );
+
+    let unknown = state
+        .handle_htmx_request("POST", "/files/delete")
+        .unwrap_err();
+    assert!(unknown.contains("unknown"));
+}
+
+#[test]
+fn ui_index_html_exposes_file_menu_and_editor_refresh_events() {
+    let html = include_str!("../ui/index.html");
+    assert!(html.contains("menubar"), "index.html must render a menu bar");
+    assert!(html.contains("New Buffer"));
+    assert!(html.contains("Open File"));
+    assert!(html.contains("Save As"));
+    assert!(html.contains("menu-file"), "index.html must declare a File menu");
+    assert!(html.contains("menu-edit"), "index.html must declare an Edit menu");
+    assert!(html.contains("menu-view"), "index.html must declare a View menu");
+    assert!(
+        html.contains("/files/open"),
+        "index.html must wire the Open File flow to /files/open"
+    );
+    assert!(
+        html.contains("/files/save"),
+        "index.html must wire the Save As flow to /files/save"
+    );
+    assert!(
+        html.contains("/files/"),
+        "HTMX bridge allowlist must include /files/ paths"
+    );
+    assert!(
+        html.contains("buffer:active_changed"),
+        "editor refresh must listen for buffer:active_changed"
+    );
+    assert!(
+        html.contains("refreshEditor"),
+        "editor refresh handler must exist"
+    );
+    assert!(
+        !html.contains("buffer:changed"),
+        "editor must not refresh on buffer:changed to avoid clobbering typing"
+    );
 }
