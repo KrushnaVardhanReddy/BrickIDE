@@ -65,3 +65,11 @@ Bricks never import or call each other directly. Instead, they publish and subsc
 To keep building Bricks effortless:
 - **`brick new <name>`**: Scaffold a working `brick.toml` + starter template in seconds.
 - **Hot-Reload**: Editing `ui/index.html` or rebuilding `plugin.wasm` refreshes the target UI slot without restarting BrickIDE.
+
+## 5. Trusted JS Islands (`[ui].island = true`)
+
+A Tier 1 Brick can opt into `[ui].island = true` in `brick.toml` to mount a trusted, self-contained JavaScript island (e.g. `@official/editor-codemirror`):
+
+- **Sanitization Exemption**: `SlotManager::mount_trusted` skips HTML sanitization for island fragments so `<script>` tags and custom DOM containers are preserved.
+- **Offline Assets**: Island scripts (such as `ui/codemirror-bundle.js`) must be vendored locally with zero Node/bundler build steps.
+- **Buffer Sync**: Editor islands communicate with core exclusively via `get_active_buffer` / `apply_buffer_edit` IPC and `brick:buffer-*` DOM events, using a `local_rev` guard to avoid echoing their own edits.

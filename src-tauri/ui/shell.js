@@ -78,6 +78,8 @@
         showLeftSidebar: true,
         showBottomPanel: true,
         openMenu: null,
+        mainEditorOccupied: false,
+        mainEditorFallback: false,
         bricks: [],
         async init() {
           const tauri = window.__TAURI__;
@@ -151,7 +153,25 @@
 
           if (tauri.event && typeof tauri.event.listen === "function") {
             await tauri.event.listen("ui:slot_refresh", () => {
-              document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
+              window.addEventListener("brick:editor-fallback", (evt) => {
+            this.mainEditorFallback = Boolean(evt.detail && evt.detail.active);
+          });
+
+          document.addEventListener("htmx:afterSwap", (evt) => {
+            const target = evt.detail?.target;
+            if (target && target.id === "slot-main-editor-host") {
+              const onlyEmptyPlaceholder =
+                target.children.length === 1 &&
+                target.firstElementChild.id === "slot-main-editor" &&
+                target.firstElementChild.innerHTML.trim() === "";
+              this.mainEditorOccupied = target.children.length > 0 && !onlyEmptyPlaceholder;
+              if (!this.mainEditorOccupied) {
+                this.mainEditorFallback = false;
+              }
+            }
+          });
+
+          document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
             });
             await tauri.event.listen("brick:event", (event) => {
               document.body.dispatchEvent(new CustomEvent("brick:event"));
@@ -174,11 +194,47 @@
                   topic === "brick:theme_changed"
                 ) {
                   this.refreshBricks();
-                  document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
+                  window.addEventListener("brick:editor-fallback", (evt) => {
+            this.mainEditorFallback = Boolean(evt.detail && evt.detail.active);
+          });
+
+          document.addEventListener("htmx:afterSwap", (evt) => {
+            const target = evt.detail?.target;
+            if (target && target.id === "slot-main-editor-host") {
+              const onlyEmptyPlaceholder =
+                target.children.length === 1 &&
+                target.firstElementChild.id === "slot-main-editor" &&
+                target.firstElementChild.innerHTML.trim() === "";
+              this.mainEditorOccupied = target.children.length > 0 && !onlyEmptyPlaceholder;
+              if (!this.mainEditorOccupied) {
+                this.mainEditorFallback = false;
+              }
+            }
+          });
+
+          document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
                 }
               }
             });
           }
+
+          window.addEventListener("brick:editor-fallback", (evt) => {
+            this.mainEditorFallback = Boolean(evt.detail && evt.detail.active);
+          });
+
+          document.addEventListener("htmx:afterSwap", (evt) => {
+            const target = evt.detail?.target;
+            if (target && target.id === "slot-main-editor-host") {
+              const onlyEmptyPlaceholder =
+                target.children.length === 1 &&
+                target.firstElementChild.id === "slot-main-editor" &&
+                target.firstElementChild.innerHTML.trim() === "";
+              this.mainEditorOccupied = target.children.length > 0 && !onlyEmptyPlaceholder;
+              if (!this.mainEditorOccupied) {
+                this.mainEditorFallback = false;
+              }
+            }
+          });
 
           document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
           document.body.dispatchEvent(new CustomEvent("brick:event"));
@@ -294,7 +350,25 @@
               await tauri.core.invoke("load_brick", { brickId: brick.id });
             }
             await this.refreshBricks();
-            document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
+            window.addEventListener("brick:editor-fallback", (evt) => {
+            this.mainEditorFallback = Boolean(evt.detail && evt.detail.active);
+          });
+
+          document.addEventListener("htmx:afterSwap", (evt) => {
+            const target = evt.detail?.target;
+            if (target && target.id === "slot-main-editor-host") {
+              const onlyEmptyPlaceholder =
+                target.children.length === 1 &&
+                target.firstElementChild.id === "slot-main-editor" &&
+                target.firstElementChild.innerHTML.trim() === "";
+              this.mainEditorOccupied = target.children.length > 0 && !onlyEmptyPlaceholder;
+              if (!this.mainEditorOccupied) {
+                this.mainEditorFallback = false;
+              }
+            }
+          });
+
+          document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
           } catch (err) {
             console.error("Brick lifecycle toggle error:", err);
           }
@@ -308,7 +382,25 @@
               slot: slotValue ? slotValue : null,
             });
             await this.refreshBricks();
-            document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
+            window.addEventListener("brick:editor-fallback", (evt) => {
+            this.mainEditorFallback = Boolean(evt.detail && evt.detail.active);
+          });
+
+          document.addEventListener("htmx:afterSwap", (evt) => {
+            const target = evt.detail?.target;
+            if (target && target.id === "slot-main-editor-host") {
+              const onlyEmptyPlaceholder =
+                target.children.length === 1 &&
+                target.firstElementChild.id === "slot-main-editor" &&
+                target.firstElementChild.innerHTML.trim() === "";
+              this.mainEditorOccupied = target.children.length > 0 && !onlyEmptyPlaceholder;
+              if (!this.mainEditorOccupied) {
+                this.mainEditorFallback = false;
+              }
+            }
+          });
+
+          document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
           } catch (err) {
             console.error("Brick slot change error:", err);
           }

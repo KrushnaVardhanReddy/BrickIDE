@@ -1221,3 +1221,83 @@ fn ui_csp_and_externalized_assets_have_no_inline_scripts_or_unsafe_eval() {
         "script-src must not contain unsafe-inline: {script_src}"
     );
 }
+
+#[test]
+fn editor_codemirror_island_mounts_into_main_editor_and_restores_fallback() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root");
+    let state = AppState::with_workspace(repo_root);
+
+    // 1. Discovered in catalog, not loaded by default
+    let bricks = state.list_bricks();
+    let cm = bricks
+        .iter()
+        .find(|b| b.id == "@official/editor-codemirror")
+        .expect("@official/editor-codemirror must be discovered");
+    assert!(!cm.loaded);
+    assert_eq!(cm.default_slot, Some(UiSlot::MainEditor));
+
+    // 2. Active buffer has content before loading
+    let initial_buf = state
+        .active_buffer()
+        .expect("active buffer")
+        .expect("initial buffer");
+    let buf_id = initial_buf.id;
+    let updated = state
+        .apply_buffer_edit(
+            buf_id,
+            brick_sdk::TextEdit::Replace {
+                start: 0,
+                end: initial_buf.content.len(),
+                text: "fn main() {\n    println!(\"hello\");\n}\n".to_string(),
+            },
+        )
+        .expect("apply edit");
+    assert_eq!(updated.content, "fn main() {\n    println!(\"hello\");\n}\n");
+
+    // 3. Load the island brick -> /slots/main-editor renders island container + bundle script (unsanitized)
+    let loaded = state
+        .load_brick("@official/editor-codemirror")
+        .expect("load @official/editor-codemirror");
+    assert!(loaded.loaded);
+    assert_eq!(loaded.active_slot, Some(UiSlot::MainEditor));
+
+    let slot_html = state
+        .handle_htmx_request("GET", "/slots/main-editor")
+        .expect("render main-editor slot");
+    assert!(
+        slot_html.contains("brick-official-editor-codemirror"),
+        "slot should contain island container: {slot_html}"
+    );
+    assert!(
+        slot_html.contains("codemirror-bundle.js") && slot_html.contains("<script"),
+        "island slot should preserve script tag for codemirror-bundle.js: {slot_html}"
+    );
+
+    // 4. Unload the island brick -> /slots/main-editor is empty and buffer content is preserved
+    state
+        .unload_brick("@official/editor-codemirror")
+        .expect("unload @official/editor-codemirror");
+    let empty_slot = state
+        .handle_htmx_request("GET", "/slots/main-editor")
+        .expect("render empty main-editor slot");
+    assert!(
+        !empty_slot.contains("brick-official-editor-codemirror")
+            && empty_slot.contains("slot-main-editor"),
+        "main-editor slot must revert to empty placeholder after unload: {empty_slot}"
+    );
+    let after_buf = state
+        .active_buffer()
+        .expect("active buffer after unload")
+        .expect("buffer present");
+    assert_eq!(after_buf.id, buf_id);
+    assert_eq!(after_buf.content, "fn main() {\n    println!(\"hello\");\n}\n");
+
+    // 5. Shell index.html hides fallback textarea when MainEditor slot is occupied
+    let index_html = include_str!("../ui/index.html");
+    assert!(
+        index_html.contains("mainEditorOccupied"),
+        "index.html must toggle fallback textarea visibility via mainEditorOccupied"
+    );
+}

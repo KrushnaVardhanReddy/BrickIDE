@@ -617,21 +617,33 @@ impl BrickHost {
             let host_weak = Arc::downgrade(self);
             let ext_weak = Arc::downgrade(&extension);
             let slot_brick_id = brick_id.clone();
-            if let Err(err) = self.slots.mount(
-                &brick_id,
-                effective_slot,
-                ui.priority,
-                ui.title.clone(),
-                Arc::new(move |slot| {
-                    let (Some(host), Some(ext)) = (host_weak.upgrade(), ext_weak.upgrade()) else {
-                        return Ok(None);
-                    };
-                    let Some(ctx) = host.context_for(&slot_brick_id) else {
-                        return Ok(None);
-                    };
-                    ext.render_slot(slot, &*ctx)
-                }),
-            ) {
+            let renderer: crate::slots::SlotRenderer = Arc::new(move |slot| {
+                let (Some(host), Some(ext)) = (host_weak.upgrade(), ext_weak.upgrade()) else {
+                    return Ok(None);
+                };
+                let Some(ctx) = host.context_for(&slot_brick_id) else {
+                    return Ok(None);
+                };
+                ext.render_slot(slot, &*ctx)
+            });
+            let mount_result = if ui.island {
+                self.slots.mount_trusted(
+                    &brick_id,
+                    effective_slot,
+                    ui.priority,
+                    ui.title.clone(),
+                    renderer,
+                )
+            } else {
+                self.slots.mount(
+                    &brick_id,
+                    effective_slot,
+                    ui.priority,
+                    ui.title.clone(),
+                    renderer,
+                )
+            };
+            if let Err(err) = mount_result {
                 if self.rollback_brick(&brick_id) {
                     let _ = extension.on_unload(&*context);
                 }

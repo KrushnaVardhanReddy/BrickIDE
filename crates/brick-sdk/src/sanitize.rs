@@ -26,7 +26,78 @@ const ALLOWED_STYLE_EXACT: &[&str] = &[
 
 const ALLOWED_STYLE_PREFIXES: &[&str] = &["flex", "grid", "font"];
 
-const ALPINE_DENYLIST: &[&str] = &["window", "document", "eval", "fetch", "Function", "import"];
+const ALPINE_DENYLIST: &[&str] = &[
+    "window",
+    "document",
+    "eval",
+    "fetch",
+    "Function",
+    "import",
+    "globalThis",
+    "self",
+    "constructor",
+    "ownerDocument",
+];
+
+fn is_safe_htmx_path(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed.starts_with('/')
+        && !trimmed.starts_with("//")
+        && !trimmed.starts_with("/\\")
+        && !trimmed.contains("://")
+        && !trimmed.contains("..")
+}
+
+fn is_safe_alpine_expr(expr: &str) -> bool {
+    let decoded = decode_html_entities(expr);
+    for denied in ALPINE_DENYLIST {
+        if contains_identifier(&decoded, denied) {
+            return false;
+        }
+    }
+    true
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '&' {
+            if let Some(semi_rel) = input[i..].find(';') {
+                let entity = &input[i + 1..i + semi_rel];
+                let decoded_ch = if let Some(hex) =
+                    entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    match entity {
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        _ => None,
+                    }
+                };
+                if let Some(c) = decoded_ch {
+                    out.push(c);
+                    while let Some(&(idx, _)) = chars.peek() {
+                        if idx <= i + semi_rel {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
 
 impl HtmlFragment {
     /// Sanitizes an HTML fragment for safe insertion into the shell webview.
@@ -54,14 +125,12 @@ impl HtmlFragment {
 
             if input[lt..].starts_with("<!--") {
                 if let Some(end) = input[lt + 4..].find("-->") {
-                    let close = lt + 4 + end + 3;
-                    out.push_str(&input[lt..close]);
-                    pos = close;
-                    continue;
+                    pos = lt + 4 + end + 3;
                 } else {
-                    removed.push("unclosed-comment".to_string());
-                    break;
+                    pos = input.len();
                 }
+                removed.push("comment".to_string());
+                continue;
             }
 
             let Some(gt_rel) = find_tag_end(&input[lt + 1..]) else {
@@ -110,6 +179,8 @@ impl HtmlFragment {
                         } else {
                             pos = input.len();
                         }
+                    } else {
+                        pos = input.len();
                     }
                 }
                 continue;
@@ -136,6 +207,36 @@ impl HtmlFragment {
                 out.push_str(" /");
             }
             out.push('>');
+
+            if !self_closing && (tag_name == "style" || tag_name == "textarea") {
+                let close_pat = format!("</{tag_name}");
+                let (raw_body, next_pos) =
+                    if let Some(close_rel) = find_case_insensitive(&input[pos..], &close_pat) {
+                        let body = &input[pos..pos + close_rel];
+                        let after_close = pos + close_rel + close_pat.len();
+                        let end = input[after_close..]
+                            .find('>')
+                            .map(|g| after_close + g + 1)
+                            .unwrap_or(input.len());
+                        (body, end)
+                    } else {
+                        (&input[pos..], input.len())
+                    };
+                pos = next_pos;
+                if tag_name == "style" {
+                    let lower_body = raw_body.to_ascii_lowercase();
+                    if lower_body.contains("url(") || lower_body.contains("expression(") {
+                        removed.push("style:unsafe-css".to_string());
+                    } else {
+                        out.push_str(raw_body);
+                    }
+                } else {
+                    out.push_str(&raw_body.replace('<', "&lt;").replace('>', "&gt;"));
+                }
+                out.push_str("</");
+                out.push_str(&tag_name);
+                out.push('>');
+            }
         }
 
         Ok((HtmlFragment::new(out), removed))
@@ -227,7 +328,9 @@ fn sanitize_attributes(attr_str: &str, removed: &mut Vec<String>) -> Vec<(String
         }
 
         if lower.starts_with("hx-") {
-            if matches!(
+            if lower.starts_with("hx-on") {
+                removed.push(format!("attr:{lower}"));
+            } else if matches!(
                 lower.as_str(),
                 "hx-get" | "hx-post" | "hx-put" | "hx-patch" | "hx-delete" | "hx-ws" | "hx-sse"
             ) {
@@ -262,6 +365,7 @@ fn sanitize_attributes(attr_str: &str, removed: &mut Vec<String>) -> Vec<(String
                 | "x-model"
                 | "x-for"
                 | "x-if"
+                | "x-init"
                 | "disabled"
                 | "checked"
                 | "selected"
@@ -309,20 +413,6 @@ fn sanitize_style(style: &str, removed: &mut Vec<String>) -> String {
         }
     }
     kept.join("; ")
-}
-
-fn is_safe_htmx_path(val: &str) -> bool {
-    let trimmed = val.trim();
-    trimmed.starts_with('/') && !trimmed.contains("://") && !trimmed.contains("..")
-}
-
-fn is_safe_alpine_expr(expr: &str) -> bool {
-    for denied in ALPINE_DENYLIST {
-        if contains_identifier(expr, denied) {
-            return false;
-        }
-    }
-    true
 }
 
 fn contains_identifier(haystack: &str, ident: &str) -> bool {

@@ -188,6 +188,7 @@
           class="editor-textarea"
           spellcheck="false"
           placeholder="Start typing in BrickIDE..."
+          x-show="!mainEditorOccupied || mainEditorFallback"
           x-model="content"
           x-on:input.debounce.75ms="syncBuffer()"
         ></textarea>
