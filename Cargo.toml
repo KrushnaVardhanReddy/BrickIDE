@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "crates/brick-sdk",
     "crates/brick-core",
-    "src-tauri",
+    "crates/brick-forge",
 ]
 
 [workspace.package]
