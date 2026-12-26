@@ -45,7 +45,6 @@
           !path.startsWith("/commands/") &&
           !path.startsWith("/bricks") &&
           !path.startsWith("/files/") &&
-          !path.startsWith("/buffers") &&
           path !== "/events"
         ) {
           return;
@@ -261,10 +260,17 @@
 
           await this.refreshBricks();
 
+          document.body.addEventListener("buffer:opened", () => {
+            this.refreshEditor();
+          });
+          document.body.addEventListener("buffer:active_changed", () => {
+            this.refreshEditor();
+          });
+
           document.addEventListener("htmx:afterRequest", (evt) => {
             const path = evt.detail?.pathInfo?.requestPath || "";
             if (path === "/api/explorer/open" && evt.detail?.successful) {
-              this.refreshEditor();
+              document.body.dispatchEvent(new CustomEvent("buffer:opened"));
             }
           });
 
@@ -453,10 +459,17 @@
             }
             await this.refreshBricks();
 
+          document.body.addEventListener("buffer:opened", () => {
+            this.refreshEditor();
+          });
+          document.body.addEventListener("buffer:active_changed", () => {
+            this.refreshEditor();
+          });
+
           document.addEventListener("htmx:afterRequest", (evt) => {
             const path = evt.detail?.pathInfo?.requestPath || "";
             if (path === "/api/explorer/open" && evt.detail?.successful) {
-              this.refreshEditor();
+              document.body.dispatchEvent(new CustomEvent("buffer:opened"));
             }
           });
             document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));
@@ -475,10 +488,17 @@
             });
             await this.refreshBricks();
 
+          document.body.addEventListener("buffer:opened", () => {
+            this.refreshEditor();
+          });
+          document.body.addEventListener("buffer:active_changed", () => {
+            this.refreshEditor();
+          });
+
           document.addEventListener("htmx:afterRequest", (evt) => {
             const path = evt.detail?.pathInfo?.requestPath || "";
             if (path === "/api/explorer/open" && evt.detail?.successful) {
-              this.refreshEditor();
+              document.body.dispatchEvent(new CustomEvent("buffer:opened"));
             }
           });
             document.body.dispatchEvent(new CustomEvent("brick:slot-refresh"));

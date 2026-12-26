@@ -142,6 +142,8 @@ fn build_router(state: AppState) -> Router {
         .route("/vendor/htmx.min.js", get(serve_htmx_js))
         .route("/vendor/alpine.min.js", get(serve_alpine_js))
         .route("/palette", get(render_palette))
+        .route("/buffers", get(render_buffers_tabs))
+        .route("/buffers/{id}/activate", post(activate_buffer))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .merge(api_routes)
         .route("/__forge/mcp/logs", get(mcp_logs))
@@ -272,6 +274,59 @@ async fn render_palette(
 async fn list_buffers(State(state): State<AppState>) -> Json<Value> {
     let buffers = state.host.buffers().list();
     Json(json!(buffers))
+}
+
+async fn render_buffers_tabs(State(state): State<AppState>) -> Html<String> {
+    let buffers = state.host.buffers().list();
+    let active_id = state
+        .host
+        .buffers()
+        .active_buffer()
+        .ok()
+        .flatten()
+        .map(|b| b.id);
+
+    let mut html = String::from("<div class=\"buffer-tabs\" role=\"tablist\">");
+    for buf in buffers {
+        let is_active = Some(buf.id) == active_id;
+        let label = match &buf.path {
+            Some(p) => p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+            None => format!("Untitled-{}", buf.id.0),
+        };
+        let dirty = if buf.is_dirty { " *" } else { "" };
+        let active_class = if is_active { " active" } else { "" };
+        let escaped_label = escape_html(&format!("{label}{dirty}"));
+        html.push_str(&format!(
+            "<button type=\"button\" role=\"tab\" class=\"buffer-tab{active_class}\" hx-post=\"/buffers/{}/activate\" hx-swap=\"none\">{escaped_label}</button>",
+            buf.id.0
+        ));
+    }
+    html.push_str("</div>");
+    Html(html)
+}
+
+async fn activate_buffer(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Response {
+    match state.host.buffers().set_active_buffer(BufferId(id)) {
+        Ok(()) => (
+            StatusCode::OK,
+            [("HX-Trigger", "buffer:active_changed")],
+            "",
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn active_buffer(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -989,5 +1044,53 @@ mod tests {
         assert!(!body.contains("README.md"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn buffers_html_route_renders_tabs_and_activates_buffer() {
+        let state = AppState::new(None);
+        let second_id = state
+            .host
+            .buffers()
+            .create_untitled("second buffer")
+            .unwrap();
+        let app = build_router(state.clone());
+
+        let res = forge_core::dispatch_protocol_request(
+            app.clone(),
+            Request::builder()
+                .uri("/buffers")
+                .body(Vec::new())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+        assert_eq!(res.status(), StatusCode::OK);
+        let html = String::from_utf8_lossy(res.body());
+        assert!(html.contains("class=\"buffer-tabs\""));
+        assert!(html.contains("class=\"buffer-tab"));
+        assert!(html.contains(&format!("hx-post=\"/buffers/{}/activate\"", second_id.0)));
+
+        let res = forge_core::dispatch_protocol_request(
+            app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/buffers/{}/activate", second_id.0))
+                .body(Vec::new())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("HX-Trigger")
+                .and_then(|v| v.to_str().ok()),
+            Some("buffer:active_changed")
+        );
+        assert_eq!(
+            state.host.buffers().active_buffer().unwrap().unwrap().id,
+            second_id
+        );
     }
 }
